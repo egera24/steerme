@@ -4,7 +4,7 @@ Implementation repository for the **Autonomus System** — an autonomous softwar
 task from intake to a reviewed, mergeable change while a human keeps authority over goals, risk, money and
 irreversible actions.
 
-**Status: E0.1–E0.5 built (2026-12-06).** The platform refuses to start on a broken configuration, a mismatched
+**Status: E0.1–E0.5 built (2026-12-06), reviewed and hardened.** The platform refuses to start on a broken configuration, a mismatched
 schema, a tampered event chain or a failed **policy self-test**; it takes a plain-language request through a
 **mechanically deterministic intake** (`READY` / `READY-BY-TRIAGE` / `ASK` / `REFUSE(code)` with the 11 coded
 refusals), writes the task and its events in one transaction, guards every state transition, exports one task's audit
