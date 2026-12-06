@@ -85,7 +85,7 @@ def migrations() -> tuple[migrate.Migration, ...]:
 @pytest.fixture()
 def migrated(owner_conn: psycopg.Connection, migrations: tuple[migrate.Migration, ...]):
     applied = migrate.apply(owner_conn, migrations)
-    assert [item.version for item in applied] == [1]
+    assert [item.version for item in applied] == [1, 2, 3]
     owner_conn.commit()
     return owner_conn
 
@@ -104,6 +104,15 @@ def app_conn_unmigrated(owner_conn: psycopg.Connection) -> Iterator[psycopg.Conn
     with _connect(TEST_APP_DSN) as conn:
         conn.execute("SET TIME ZONE 'UTC'")
         yield conn
+
+
+@pytest.fixture()
+def aut_home(tmp_path: Path, monkeypatch) -> Path:
+    """Keep content-addressed artifact bytes inside the test's temporary directory."""
+    home = tmp_path / "aut"
+    home.mkdir()
+    monkeypatch.setenv("AUTONOMUS_HOME", str(home))
+    return home
 
 
 def tamper(owner_conn: psycopg.Connection, statement: str, params: tuple = ()) -> None:
@@ -209,3 +218,58 @@ def make_config_repo(
                 ["git", "-C", str(repo), "add", "config"], check=True, capture_output=True
             )
     return repo
+
+
+BASE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+FIXTURE_FILE = Path(__file__).parent / "fixtures" / "intake-requests.json"
+
+
+def base_request(**overrides) -> dict:
+    """A complete, READY request (TC-01, RSK1) that a test can bend one field at a time."""
+    request = {
+        "task_key": "test-ready-bugfix",
+        "task_class": "TC-01",
+        "intent": 'parse_amount("1,5") returns 1.5; it currently raises ValueError',
+        "project_id": "autonomus-system",
+        "repo_id": "autonomus-system",
+        "base_commit": BASE_COMMIT,
+        "data_class": "internal",
+        "delivery_target": "local-only",
+        "owner": "owner",
+        "requested_by": "owner",
+        "size": {"files": 1, "changed_lines": 20, "contracts": 0},
+        "acceptance": [
+            "AC-1: GIVEN the current commit WHEN `pytest tests/test_amount.py -k comma` runs THEN "
+            "the exit code SHALL be 0\n"
+            " check: assertion:tests/test_amount.py::test_comma_decimal"
+        ],
+        "current_behaviour": {"kind": "repro", "ref": "issue-42"},
+        "repository": {"access": "local", "baseline": "green"},
+        "verification": {
+            "commands": [{"command": "uv run pytest -q", "env": "local", "timeout_s": 300}],
+            "skipped": "n/a",
+        },
+        "risk": {
+            "proposed_tier": "RSK1",
+            "reason": "one parser function, no public API change",
+            "constraints": ["no change to the public API"],
+            "non_goals": ["locale support"],
+            "rollback": "revert the task's single commit",
+        },
+        "caps": {
+            "cost_usd": "1.0000",
+            "wall_s": 3600,
+            "human_min": 20,
+            "stop_rule": "park at 80%, cancel at 100%",
+        },
+        "effect": {"paths": ["src/autonomus/amount.py"]},
+    }
+    request.update(overrides)
+    return request
+
+
+def fixture_requests() -> list[dict]:
+    import json
+
+    return json.loads(FIXTURE_FILE.read_text(encoding="utf-8"))["requests"]

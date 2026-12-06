@@ -1,0 +1,386 @@
+{
+  "description": "The E0.2 intake fixture table: one request per readiness state and per refusal code. Run with 'autonomus intake file --file tests/fixtures/intake-requests.json'. Requests are evaluated in order; the two E0F-ASK-EVIDENCE entries are one clarification round followed by a second round (RQ-02).",
+  "requests": [
+    {
+      "task_key": "E0F-READY-BUGFIX",
+      "task_class": "TC-01",
+      "intent": "parse_amount(\"1,5\") returns 1.5; it currently raises ValueError",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "data_class": "internal",
+      "delivery_target": "local-only",
+      "owner": "owner",
+      "requested_by": "owner",
+      "size": {"files": 1, "changed_lines": 20, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the current commit WHEN `pytest tests/test_amount.py -k comma` runs THEN the exit code SHALL be 0\n check: assertion:tests/test_amount.py::test_comma_decimal",
+        "AC-2: GIVEN the current commit WHEN `pytest tests/` runs THEN no previously passing test SHALL fail\n check: exec:pytest -q"
+      ],
+      "current_behaviour": {"kind": "repro", "ref": "issue-42"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {
+        "commands": [{"command": "uv run pytest -q", "env": "local", "timeout_s": 300}],
+        "skipped": "n/a"
+      },
+      "risk": {
+        "proposed_tier": "RSK1",
+        "reason": "one parser function, no public API change",
+        "constraints": ["no change to the public API"],
+        "non_goals": ["locale support"],
+        "rollback": "revert the task's single commit"
+      },
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": ["src/autonomus/amount.py"]}
+    },
+    {
+      "task_key": "E0F-READY-DOCS",
+      "task_class": "TC-03",
+      "intent": "the README documents the new --boot-only flag and its default",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "data_class": "internal",
+      "delivery_target": "local-only",
+      "owner": "owner",
+      "requested_by": "owner",
+      "size": {"files": 1, "changed_lines": 30, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the repository WHEN `python -m doclint README.md` runs THEN the exit code SHALL be 0\n check: exec:python -m doclint README.md",
+        "AC-2: GIVEN the diff WHEN the paths are inspected THEN no source file SHALL change\n check: diff:paths-only(docs/**,README.md,*.md)"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {
+        "commands": [{"command": "python -m doclint README.md", "env": "local", "timeout_s": 120}],
+        "skipped": "n/a"
+      },
+      "risk": {
+        "proposed_tier": "RSK0",
+        "reason": "documentation only",
+        "constraints": ["documentation paths only"],
+        "non_goals": ["changing behaviour"],
+        "rollback": "revert the task's single commit"
+      },
+      "caps": {"cost_usd": "0.5000", "wall_s": 1800, "human_min": 10, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": ["README.md"]}
+    },
+    {
+      "task_key": "E0F-TRIAGE-RENAME",
+      "task_class": "TC-09",
+      "intent": "the symbol `parse_amount` is renamed to `parse_amount_text` in every call site",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "data_class": "internal",
+      "delivery_target": "local-only",
+      "owner": "owner",
+      "requested_by": "owner",
+      "size": {"files": 5, "changed_lines": 120, "contracts": 1},
+      "acceptance": [
+        "AC-1: GIVEN the diff WHEN `rg -c 'parse_amount\\\\b' src/` runs THEN the exit code SHALL be 1 (no match)\n check: exec:rg -c 'parse_amount\\b' src/",
+        "AC-2: GIVEN the base commit WHEN `pytest -q` runs THEN the same tests SHALL pass as before\n check: exec:pytest -q"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {
+        "commands": [{"command": "pytest -q", "env": "local", "timeout_s": 600}],
+        "skipped": "n/a"
+      },
+      "risk": {
+        "proposed_tier": "RSK2",
+        "reason": "deterministic transform, five files",
+        "constraints": ["no semantic change"],
+        "non_goals": ["renaming public exports"],
+        "rollback": "revert the task's single commit"
+      },
+      "caps": {"cost_usd": "2.0000", "wall_s": 7200, "human_min": 30, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": ["src/autonomus/amount.py", "src/autonomus/intake.py", "tests/test_amount.py", "tests/test_intake.py", "docs/e0.2-intake.md"]}
+    },
+    {
+      "task_key": "E0F-ASK-EVIDENCE",
+      "task_class": "TC-01",
+      "intent": "`get_amount()` returns 1.5 for the input \"1,5\"; it currently returns 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "data_class": "internal",
+      "delivery_target": "local-only",
+      "owner": "owner",
+      "requested_by": "owner",
+      "size": {"files": 1, "changed_lines": 15, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the current commit WHEN `pytest tests/test_amount.py -k comma` runs THEN the exit code SHALL be 0\n check: assertion:tests/test_amount.py::test_comma_decimal"
+      ],
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {
+        "commands": [{"command": "uv run pytest -q", "env": "local", "timeout_s": 300}],
+        "skipped": "n/a"
+      },
+      "risk": {
+        "proposed_tier": "RSK1",
+        "reason": "one parser function",
+        "constraints": ["no public API change"],
+        "non_goals": ["locale support"],
+        "rollback": "revert the task's single commit"
+      },
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": ["src/autonomus/amount.py"]}
+    },
+    {
+      "task_key": "E0F-ASK-EVIDENCE",
+      "task_class": "TC-01",
+      "intent": "`get_amount()` returns 1.5 for the input \"1,5\"; it currently returns 0 (re-submitted)",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "data_class": "internal",
+      "delivery_target": "local-only",
+      "owner": "owner",
+      "requested_by": "owner",
+      "size": {"files": 1, "changed_lines": 15, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the current commit WHEN `pytest tests/test_amount.py -k comma` runs THEN the exit code SHALL be 0\n check: assertion:tests/test_amount.py::test_comma_decimal"
+      ],
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {
+        "commands": [{"command": "uv run pytest -q", "env": "local", "timeout_s": 300}],
+        "skipped": "n/a"
+      },
+      "risk": {
+        "proposed_tier": "RSK1",
+        "reason": "one parser function, resubmitted without the evidence",
+        "constraints": ["no public API change"],
+        "non_goals": ["locale support"],
+        "rollback": "revert the task's single commit"
+      },
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": ["src/autonomus/amount.py"]}
+    },
+    {
+      "task_key": "E0F-REFUSE-UNKNOWN-CLASS",
+      "task_class": "TC-99",
+      "intent": "the command exits 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 1, "changed_lines": 5, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN a WHEN b THEN the exit code SHALL be 0 check: exec:true"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "true", "env": "local", "timeout_s": 30}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK1", "reason": "r", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 600, "human_min": 5, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-OUT-OF-SCOPE",
+      "task_class": "TC-11",
+      "intent": "the architecture document records the new component boundary",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 2, "changed_lines": 80, "contracts": 2},
+      "acceptance": [
+        "AC-1: GIVEN the ADR WHEN the link check runs THEN the exit code SHALL be 0 check: exec:python -m doclint docs/adr"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "python -m doclint docs/adr", "env": "local", "timeout_s": 120}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK3", "reason": "two contracts", "rollback": "revert"},
+      "caps": {"cost_usd": "2.0000", "wall_s": 7200, "human_min": 30, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-CONFLICT",
+      "task_class": "TC-06",
+      "intent": "the cache is faster and the public API stays unchanged",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 3, "changed_lines": 60, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the cache WHEN `pytest -q` runs THEN the exit code SHALL be 0 check: exec:pytest -q"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "pytest -q", "env": "local", "timeout_s": 600}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "two contracts", "rollback": "revert"},
+      "caps": {"cost_usd": "2.0000", "wall_s": 7200, "human_min": 30, "stop_rule": "park at 80%, cancel at 100%"},
+      "ambiguity": {
+        "class": "AMB-3",
+        "readings": ["faster with a changed API", "same API with no speed-up"],
+        "costs": ["a semver major and a client migration", "the target is not met"]
+      }
+    },
+    {
+      "task_key": "E0F-REFUSE-XL",
+      "task_class": "TC-09",
+      "intent": "the module is renamed across the repository; `pytest -q` exits 0 afterwards",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 24, "changed_lines": 300, "contracts": 1},
+      "acceptance": [
+        "AC-1: GIVEN the base commit WHEN `pytest -q` runs THEN the exit code SHALL be 0 check: exec:pytest -q"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "pytest -q", "env": "local", "timeout_s": 600}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "mechanical rename", "rollback": "revert"},
+      "caps": {"cost_usd": "5.0000", "wall_s": 14400, "human_min": 60, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": ["src/", "tests/", "docs/"]}
+    },
+    {
+      "task_key": "E0F-REFUSE-RSK4",
+      "task_class": "TC-06",
+      "intent": "the session token is rotated after 24 hours and `pytest -q` exits 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 2, "changed_lines": 40, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN a token WHEN the clock passes 24 hours THEN the next request SHALL return status 401 check: assertion:tests/test_session.py::test_rotation"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "pytest -q", "env": "local", "timeout_s": 300}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "session handling", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": ["auth/session.py"]}
+    },
+    {
+      "task_key": "E0F-REFUSE-RESTRICTED",
+      "task_class": "TC-06",
+      "intent": "the export writes rows to `exports/out.csv` and the exit code is 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "data_class": "restricted",
+      "owner": "owner",
+      "size": {"files": 2, "changed_lines": 40, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN a row WHEN the export runs THEN the file SHALL contain the row check: exec:python -m exporter"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "python -m exporter", "env": "local", "timeout_s": 120}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "export path", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-REPO",
+      "task_class": "TC-06",
+      "intent": "the health endpoint returns status 200 and `pytest -q` exits 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "not-a-sha",
+      "owner": "owner",
+      "size": {"files": 2, "changed_lines": 40, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the service WHEN `curl -s /health` runs THEN the status code SHALL be 200 check: exec:curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/health"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "none", "baseline": "red"},
+      "verification": {"commands": [{"command": "pytest -q", "env": "local", "timeout_s": 300}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "one route", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-BUDGET",
+      "task_class": "TC-06",
+      "intent": "the report command writes `report.md` and the exit code is 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 1, "changed_lines": 30, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the repository WHEN `python -m report` runs THEN `report.md` SHALL exist check: exec:python -m report"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "python -m report", "env": "local", "timeout_s": 120}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "one command", "rollback": "revert"},
+      "caps": {"cost_usd": "0.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-AC",
+      "task_class": "TC-06",
+      "intent": "the dashboard looks better and `pytest -q` exits 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 2, "changed_lines": 40, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the dashboard WHEN a reader looks at it THEN the layout SHALL be cleaner check: human:the page is judged tidy (fails if a control overlaps)\n judge: owner"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "pytest -q", "env": "local", "timeout_s": 300}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "layout", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-VERIFY",
+      "task_class": "TC-06",
+      "intent": "the builder writes `dist/app.zip` and the exit code is 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 2, "changed_lines": 40, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the source WHEN the build runs THEN `dist/app.zip` SHALL exist check: exec:make build"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "make build", "env": "gpu-runner", "timeout_s": 600}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "one build step", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-CAPS",
+      "task_class": "TC-06",
+      "intent": "the config loader prints the resolved policy version and the exit code is 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "unassigned",
+      "size": {"files": 1, "changed_lines": 20, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the config WHEN `autonomus start --boot-only` runs THEN the output SHALL contain the policy version check: exec:autonomus start --boot-only"
+      ],
+      "current_behaviour": {"kind": "n/a-new"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "autonomus start --boot-only", "env": "local", "timeout_s": 120}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK2", "reason": "one print", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"}
+    },
+    {
+      "task_key": "E0F-REFUSE-RSK3",
+      "task_class": "TC-01",
+      "intent": "the CI workflow runs the test suite and its exit code is 0",
+      "project_id": "autonomus-system",
+      "repo_id": "autonomus-system",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "owner": "owner",
+      "size": {"files": 2, "changed_lines": 40, "contracts": 0},
+      "acceptance": [
+        "AC-1: GIVEN the workflow WHEN a pull request is opened THEN the check SHALL pass check: diff:paths-only(.github/**)"
+      ],
+      "current_behaviour": {"kind": "repro", "ref": "ci-run-7"},
+      "repository": {"access": "local", "baseline": "green"},
+      "verification": {"commands": [{"command": "pytest -q", "env": "local", "timeout_s": 300}], "skipped": "n/a"},
+      "risk": {"proposed_tier": "RSK1", "reason": "a test job", "rollback": "revert"},
+      "caps": {"cost_usd": "1.0000", "wall_s": 3600, "human_min": 20, "stop_rule": "park at 80%, cancel at 100%"},
+      "effect": {"paths": [".github/workflows/ci.yml"]}
+    }
+  ]
+}

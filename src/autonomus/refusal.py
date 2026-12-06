@@ -54,6 +54,16 @@ CHAIN_SEQ_GAP = "CHAIN_SEQ_GAP"
 EVENT_INVALID = "EVENT_INVALID"
 ARTIFACT_INVALID = "ARTIFACT_INVALID"
 
+# --- shared error taxonomy (interfaces.md §1.2; used from E0.3) --------------
+#: A request or call whose shape is wrong (`protocol`) or one that conflicts with the stored state
+#: (`conflict`). The taxonomy is the shared error object's closed set; a state transition outside
+#: the state machine's table is a `conflict`, never a silent skip.
+PROTOCOL = "protocol"
+CONFLICT = "conflict"
+POLICY_DENIED = "policy_denied"
+APPROVAL_UNAVAILABLE = "approval_unavailable"
+AMBIGUOUS_EFFECT = "ambiguous_effect"
+
 # --- process lifecycle (E0.1) ----------------------------------------------
 PLATFORM_ALREADY_RUNNING = "PLATFORM_ALREADY_RUNNING"
 PLATFORM_ROOT_NOT_FOUND = "PLATFORM_ROOT_NOT_FOUND"
