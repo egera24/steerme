@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 import psycopg
 
+from . import eventlog, secretscan
 from .paths import artifacts_dir
 from .refusal import ARTIFACT_INVALID, Refusal
 
@@ -73,6 +74,13 @@ def register(
     if retention not in RETENTION_CLASSES:
         raise Refusal(ARTIFACT_INVALID, f"artifact retention_class {retention!r} is not valid")
 
+    # Redaction at write (data-model.md §6, invariant 8): scan the bytes before the row exists.
+    # A hit does not lose the record — it quarantines it and raises an incident, so the artifact
+    # is excluded from context and export instead of being silently trusted.
+    findings = secretscan.scan_bytes(content, label="artifact")
+    if findings:
+        redaction_state = "quarantined"
+
     digest = hashlib.sha256(content).hexdigest()
     uri = f"artifacts/{digest[:2]}/{digest}"
     path = artifacts_dir() / digest[:2] / digest
@@ -108,4 +116,20 @@ def register(
             "retention_class": retention,
         },
     )
+    if findings:
+        eventlog.append(
+            conn,
+            type="incident.opened",
+            actor="system",
+            data_class=data_class,
+            task_id=task_id,
+            payload={
+                "severity": "S2",
+                "class": "secret",
+                "summary_ref": artifact_id,
+                "artifact_id": artifact_id,
+                "findings": len(findings),
+                "patterns": sorted({finding.pattern for finding in findings}),
+            },
+        )
     return ArtifactRef(id=artifact_id, sha256=digest, uri=uri, bytes=len(content))

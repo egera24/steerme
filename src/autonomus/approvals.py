@@ -70,6 +70,9 @@ GATES: tuple[str, ...] = (
 )
 DECISIONS: tuple[str, ...] = ("approve", "reject", "request_change", "stop")
 SURFACES: tuple[str, ...] = ("cli", "board", "out_of_band", "notification")
+#: Where an approval may be *decided*. FR-HIT-07: a decision needs a surface that can display the
+#: diff; `notification` can raise a request and can never carry a decision.
+DECISION_SURFACES: tuple[str, ...] = ("cli", "board", "out_of_band")
 CAUSES: tuple[str, ...] = ("diff_change", "policy_change", "evidence_change")
 REVIEWER_MODES: tuple[str, ...] = ("owner", "agent", "absent")
 #: The one refusal code the gate-side path records (AM-002 §3, §6).
@@ -285,20 +288,36 @@ def decide(
     reason: str,
     shown_evidence_hash: str,
     shown_policy_version: str,
-    spent_minutes: int | None = None,
+    spent_minutes: int,
+    current_policy_version: str,
     surface: str = "cli",
-    current_policy_version: str | None = None,
     override_of: str | None = None,
 ) -> DecideResult:
-    """Record the human decision. Terminal: a second decision on the row is a ``conflict``."""
+    """Record the human decision. Terminal: a second decision on the row is a ``conflict``.
+
+    The checks the review found missing run before the UPDATE:
+    - the row is locked ``FOR UPDATE`` (two decisions cannot race);
+    - the task is not closed;
+    - the surface can display the diff (``notification`` cannot decide, FR-HIT-07);
+    - ``current_policy_version`` is required, not optional (a caller cannot switch the check off);
+    - an ``approve`` recomputes the **current** evidence digest: the shown hash must match the row
+      *and* the evidence must not have moved since the request;
+    - an ``approve`` on a ``code_review`` (RSK3) change gate is refused until a review can be
+      recorded (AM-002 §4/§5): at E0 the only path is the recorded ``reviewer_unavailable`` → RQ-11;
+    - ``spent_minutes`` is required: it is the human-minute ledger's only source (TH-01).
+    """
     if conn.autocommit:
         raise Refusal(
             CONFLICT, "an approval decision must run inside a transaction (data-model.md §10 invariant 1)"
         )
     if decision not in DECISIONS:
         raise Refusal(PROTOCOL, f"decision {decision!r} is not one of {', '.join(DECISIONS)}")
-    if surface not in SURFACES:
-        raise Refusal(PROTOCOL, f"surface {surface!r} is not one of {', '.join(SURFACES)}")
+    if surface not in DECISION_SURFACES:
+        raise Refusal(
+            PROTOCOL,
+            f"surface {surface!r} cannot carry a decision: a decision needs a diff-capable surface "
+            f"({', '.join(DECISION_SURFACES)}; FR-HIT-07)",
+        )
     if not isinstance(reason, str) or not reason.strip():
         raise Refusal(PROTOCOL, "a decision requires a one-line reason (FR-HIT-01)")
     if "\n" in reason or "\r" in reason:
@@ -308,14 +327,29 @@ def decide(
         )
     if not _valid_actor(actor) or not actor.startswith("human:"):
         raise Refusal(POLICY_DENIED, "only a recorded human decision is an approval (actor human:<id>)")
-    if spent_minutes is not None and spent_minutes < 0:
-        raise Refusal(PROTOCOL, "spent_minutes cannot be negative")
+    if not isinstance(spent_minutes, int) or isinstance(spent_minutes, bool) or spent_minutes < 0:
+        raise Refusal(
+            PROTOCOL,
+            "spent_minutes is required and cannot be negative: it is the human-minute ledger (TH-01)",
+        )
 
-    row = _row(conn, approval_id)
+    row = conn.execute(
+        "SELECT * FROM approval WHERE id = %s FOR UPDATE", (approval_id,)
+    ).fetchone()
+    if row is None:
+        raise Refusal(CONFLICT, f"approval {approval_id} does not exist")
     if row["decision"] is not None:
         raise Refusal(
             CONFLICT,
             f"approval {approval_id} was already decided ({row['decision']}); an approval row is terminal",
+        )
+    task = conn.execute("SELECT * FROM task WHERE id = %s", (row["task_id"],)).fetchone()
+    if task is None:
+        raise Refusal(CONFLICT, f"task {row['task_id']} does not exist")
+    if task["state"] == "closed":
+        raise Refusal(
+            CONFLICT,
+            f"task {row['task_id']} is closed ({task['outcome']}); a closed task has no gate to decide",
         )
     if shown_evidence_hash != row["evidence_hash"]:
         raise Refusal(
@@ -329,8 +363,8 @@ def decide(
             PROTOCOL,
             f"shown_policy_version {shown_policy_version} is not the request's {row['policy_version']}",
         )
-    if decision == "approve":
-        if current_policy_version is not None and current_policy_version != row["policy_version"]:
+    if current_policy_version != row["policy_version"]:
+        if decision == "approve":
             raise Refusal(
                 CONFLICT,
                 f"the policy version moved on ({row['policy_version']} -> {current_policy_version}); "
@@ -340,11 +374,31 @@ def decide(
                     "silence holds the task parked"
                 ),
             )
+    if decision == "approve":
         if row["invalidated_by"]:
             raise Refusal(
                 CONFLICT,
                 f"approval {approval_id} was invalidated by {row['invalidated_by']}; it cannot be approved",
                 detail="a stale approval is never reused: re-request a new row",
+            )
+        current_evidence = audit.approval_evidence_hash(conn, row["task_id"])
+        if current_evidence != row["evidence_hash"]:
+            raise Refusal(
+                CONFLICT,
+                "the evidence moved on since the request: the approval is stale and is never reused",
+                detail=(
+                    f"shown {shown_evidence_hash[:16]}…, current {current_evidence[:16]}…; "
+                    "invalidate it and re-request (T-19)"
+                ),
+            )
+        if task["risk_tier"] == "RSK3" and row["gate"] == "change":
+            raise Refusal(
+                CONFLICT,
+                "a code_review (RSK3) change cannot be approved: the review record is E2.1's",
+                detail=(
+                    "AM-002 §4/§5: the tier blocks on a recorded review; at E0 the only path is the "
+                    "owner's reviewer_unavailable act, which records RQ-11"
+                ),
             )
 
     decided_at = datetime.now(UTC)
@@ -366,25 +420,21 @@ def decide(
             "id": approval_id,
         },
     )
-    task = conn.execute(
-        "SELECT data_class FROM task WHERE id = %s", (row["task_id"],)
-    ).fetchone()
     payload: dict[str, Any] = {
         "approval_id": approval_id,
         "decision": decision,
         "decided_by": actor,
         "reason": reason.strip(),
+        "spent_minutes": spent_minutes,
         "surface": surface,
     }
-    if spent_minutes is not None:
-        payload["spent_minutes"] = spent_minutes
     if override_of:
         payload["override_of"] = override_of
     event = eventlog.append(
         conn,
         type="approval.decided",
         actor=actor,
-        data_class=task["data_class"] if task else "internal",
+        data_class=task["data_class"],
         task_id=row["task_id"],
         payload=payload,
     )
@@ -431,11 +481,12 @@ def invalidate(
         "UPDATE approval SET invalidated_by = %s, invalidated_at = now() WHERE id = %s",
         (cause, approval_id),
     )
+    task = conn.execute("SELECT data_class FROM task WHERE id = %s", (row["task_id"],)).fetchone()
     event = eventlog.append(
         conn,
         type="approval.invalidated",
         actor=actor if _valid_actor(actor) else "system",
-        data_class="internal",
+        data_class=task["data_class"] if task else "internal",
         task_id=row["task_id"],
         payload={
             key: value

@@ -48,12 +48,20 @@ def assert_refusal(code: str, call) -> Refusal:
     return caught.value
 
 
+def decide(conn, approval_id, *, table, **kwargs):
+    """`approvals.decide` with the two required arguments a test rarely varies."""
+    kwargs.setdefault("spent_minutes", 5)
+    kwargs.setdefault("current_policy_version", table.policy_version)
+    return approvals.decide(conn, approval_id, **kwargs)
+
+
 def decided(app_conn, table, task_id="T-000123", gate="change"):
     requested = approvals.request(app_conn, task_id, gate, table=table)
     app_conn.commit()
-    result = approvals.decide(
+    result = decide(
         app_conn,
         requested.approval_id,
+        table=table,
         actor=OWNER,
         decision="approve",
         reason="behaviour matches AC-1; test diff unchanged",
@@ -127,25 +135,29 @@ def test_a_decided_row_frees_the_gate_for_a_new_request(app_conn, table, task):
 def test_a_decision_needs_a_one_line_reason_and_the_shown_hash(app_conn, table, task):
     requested = approvals.request(app_conn, task, "change", table=table)
 
-    def decide(**overrides):
+    def attempt(**overrides):
         values = {
             "actor": OWNER,
             "decision": "approve",
             "reason": "fine",
             "shown_evidence_hash": requested.evidence_hash,
             "shown_policy_version": requested.policy_version,
+            "spent_minutes": 5,
+            "current_policy_version": table.policy_version,
         }
         values.update(overrides)
         return approvals.decide(app_conn, requested.approval_id, **values)
 
-    assert_refusal(PROTOCOL, lambda: decide(reason="  "))
-    assert_refusal(PROTOCOL, lambda: decide(reason="two\nlines"))
-    assert_refusal(PROTOCOL, lambda: decide(shown_evidence_hash="0" * 64))
-    assert_refusal(PROTOCOL, lambda: decide(shown_policy_version="ffffffffffffffff"))
-    assert_refusal(POLICY_DENIED, lambda: decide(actor="agent:reviewer"))
-    assert_refusal(PROTOCOL, lambda: decide(decision="maybe"))
+    assert_refusal(PROTOCOL, lambda: attempt(reason="  "))
+    assert_refusal(PROTOCOL, lambda: attempt(reason="two\nlines"))
+    assert_refusal(PROTOCOL, lambda: attempt(shown_evidence_hash="0" * 64))
+    assert_refusal(PROTOCOL, lambda: attempt(shown_policy_version="ffffffffffffffff"))
+    assert_refusal(POLICY_DENIED, lambda: attempt(actor="agent:reviewer"))
+    assert_refusal(PROTOCOL, lambda: attempt(decision="maybe"))
+    assert_refusal(PROTOCOL, lambda: attempt(surface="notification"))
+    assert_refusal(PROTOCOL, lambda: attempt(spent_minutes=None))
 
-    result = decide()
+    result = attempt()
     assert result.decision == "approve"
     row = app_conn.execute(
         "SELECT * FROM approval WHERE id = %s", (requested.approval_id,)
@@ -153,7 +165,7 @@ def test_a_decision_needs_a_one_line_reason_and_the_shown_hash(app_conn, table, 
     assert (row["decision"], row["decided_by"], row["spent_minutes"]) == (
         "approve",
         OWNER,
-        None,
+        5,
     )
     event = app_conn.execute(
         "SELECT actor, payload FROM event WHERE type = 'approval.decided'"
@@ -161,15 +173,17 @@ def test_a_decision_needs_a_one_line_reason_and_the_shown_hash(app_conn, table, 
     assert event["actor"] == OWNER
     assert event["payload"]["decision"] == "approve"
     assert event["payload"]["reason"] == "fine"
+    assert event["payload"]["spent_minutes"] == 5
 
 
 def test_a_decided_row_is_terminal(app_conn, table, task):
     requested, _ = decided(app_conn, table)
     assert_refusal(
         CONFLICT,
-        lambda: approvals.decide(
+        lambda: decide(
             app_conn,
             requested.approval_id,
+            table=table,
             actor=OWNER,
             decision="reject",
             reason="changed my mind",
@@ -183,23 +197,26 @@ def test_a_decision_whose_policy_moved_on_is_refused(app_conn, table, task):
     requested = approvals.request(app_conn, task, "change", table=table)
 
     def approve(current):
-        return approvals.decide(
+        return decide(
             app_conn,
             requested.approval_id,
+            table=table,
             actor=OWNER,
             decision="approve",
             reason="still the same diff",
             shown_evidence_hash=requested.evidence_hash,
             shown_policy_version=requested.policy_version,
             current_policy_version=current,
+            spent_minutes=6,
         )
 
     refusal = assert_refusal(CONFLICT, lambda: approve("ffffffffffffffff"))
     assert "stale" in refusal.message
     # Disposing of it is still possible, and then a new request is a new row.
-    approvals.decide(
+    decide(
         app_conn,
         requested.approval_id,
+        table=table,
         actor=OWNER,
         decision="stop",
         reason="the policy version moved; re-request",
@@ -214,11 +231,23 @@ def test_a_decision_whose_policy_moved_on_is_refused(app_conn, table, task):
 
 
 def test_an_approval_is_valid_after_ninety_days(app_conn, table, task):
-    """AC-E0-11: age is never a factor. Backdate the request; nothing else changes."""
-    requested, _ = decided(app_conn, table)
+    """AC-E0-11: age is never a factor. Backdate the request, then decide; nothing else changes."""
+    requested = approvals.request(app_conn, task, "change", table=table)
     app_conn.execute(
         "UPDATE approval SET requested_at = now() - interval '90 days' WHERE id = %s",
         (requested.approval_id,),
+    )
+    app_conn.commit()
+    decide(
+        app_conn,
+        requested.approval_id,
+        table=table,
+        actor=OWNER,
+        decision="approve",
+        reason="behaviour matches AC-1; test diff unchanged",
+        shown_evidence_hash=requested.evidence_hash,
+        shown_policy_version=requested.policy_version,
+        spent_minutes=12,
     )
     app_conn.commit()
     result = approvals.check(app_conn, requested.approval_id, table=table)
@@ -249,11 +278,29 @@ def test_a_changed_evidence_set_invalidates(app_conn, table, task):
 
 
 def test_a_reverted_evidence_change_makes_it_valid_again(app_conn, table, task):
-    """The check is a comparison, not a latch: only the digest decides, no expiry (D-047)."""
+    """The check is a comparison, not a latch: only the digest decides, no expiry (D-047).
+
+    The first version of this test never changed the evidence and never reverted it (the review
+    called it out): it now registers a diff, sees the approval go stale, removes the artifact row
+    and sees it return to valid.
+    """
     requested, _ = decided(app_conn, table)
-    app_conn.execute("UPDATE approval SET invalidated_by = NULL, invalidated_at = NULL")
+    artifact = register_artifact(
+        app_conn,
+        canonical_json_bytes({"diff": "a change that will be withdrawn"}),
+        kind="source_diff",
+        scope="task",
+        data_class="internal",
+        media_type="application/json",
+        task_id=task,
+    )
     app_conn.commit()
-    assert approvals.check(app_conn, requested.approval_id, table=table).valid
+    assert not approvals.check(app_conn, requested.approval_id, table=table).valid
+    app_conn.execute("DELETE FROM artifact WHERE id = %s", (artifact.id,))
+    app_conn.commit()
+    result = approvals.check(app_conn, requested.approval_id, table=table)
+    assert result.valid, result.reasons
+    assert result.evidence_current
 
 
 def test_a_policy_change_invalidates(app_conn, table, task):
@@ -276,9 +323,10 @@ def test_an_undecided_approval_is_not_valid_and_silence_holds(app_conn, table, t
 
 def test_a_rejected_decision_is_not_a_valid_approval(app_conn, table, task):
     requested = approvals.request(app_conn, task, "change", table=table)
-    approvals.decide(
+    decide(
         app_conn,
         requested.approval_id,
+        table=table,
         actor=OWNER,
         decision="request_change",
         reason="the test diff is missing the regression test",
@@ -331,9 +379,10 @@ def test_an_invalidated_approval_cannot_be_approved(app_conn, table, task):
     approvals.invalidate(app_conn, requested.approval_id, cause="diff_change")
     assert_refusal(
         CONFLICT,
-        lambda: approvals.decide(
+        lambda: decide(
             app_conn,
             requested.approval_id,
+            table=table,
             actor=OWNER,
             decision="approve",
             reason="looks fine to me",

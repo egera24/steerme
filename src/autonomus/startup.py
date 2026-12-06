@@ -57,6 +57,8 @@ class ReconcileInfo:
     detail_ref: str | None
     tasks_resumed: int = 0
     tasks_parked: int = 0
+    effects_checked: int = 0
+    verdict: str = "consistent"
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,7 @@ class BootReport:
     selftest_ok: bool = True
     selftest_checks: int = 0
     selftest_detail: tuple[str, ...] = ()
+    invalidated_approvals: int = 0
 
 
 def check_postgres(conn: psycopg.Connection) -> PostgresInfo:
@@ -111,24 +114,36 @@ def check_schema(
 
 
 def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
-    """Account for every non-terminal task, and recover every running step with no live lease.
+    """Account for every non-terminal task, recover expired leases, and reconcile effects.
 
-    ``state-machine.md`` §7.1–§7.2 is the normative rule: a ``running`` step whose lease has expired
+    ``state-machine.md`` §7.1–§7.3 is the normative rule: a ``running`` step whose lease has expired
     (or that never had one) is **not** assumed done — its open ``attempt`` is closed
-    ``failed(process_died)`` and the step becomes ``failed``. What happens to the task follows
-    §7.2: retry inside the step budget (the task keeps its state and the worker resumes at the step
-    boundary) or, when the budget is spent, park ``lease``. A ``queued`` task holding a running step
-    is an inconsistent record and parks ``reconcile``. A step with a **live** lease is left alone:
-    another process may be working it.
+    ``failed(process_died)`` (``retryable`` computed from the step budget, data-model §3.4) and the
+    step becomes ``failed``. The task keeps its state and resumes at the step boundary, or parks
+    ``lease`` when the budget is spent; a task that is already parked is left parked rather than
+    re-parked (the review found that ``T-17`` from ``parked`` raised and bricked startup). A
+    ``queued`` task holding a running step is inconsistent and parks ``reconcile``.
 
-    E0 has no external effects (the ``effect`` table stays empty), so the pass records
-    ``effects_checked = 0`` and the verdict ``consistent`` — there is nothing that could disagree.
+    Effects: E0 has no effect reader, so any effect left in ``requested`` makes the pass
+    **``ambiguous``** and parks its task ``reconcile`` — a verdict of ``consistent`` is *derived*
+    from the effect rows, never written as a literal (the review's finding).
     """
+    effects = conn.execute("SELECT id, task_id, kind, state FROM effect ORDER BY id").fetchall()
+    requested_effects = [row for row in effects if row["state"] == "requested"]
+    verdict = "ambiguous" if requested_effects else "consistent"
+
     tasks = conn.execute(
-        "SELECT id, state, data_class FROM task WHERE state <> 'closed' ORDER BY id FOR UPDATE"
+        "SELECT id, state, park_reason, data_class FROM task WHERE state <> 'closed' ORDER BY id "
+        "FOR UPDATE"
     ).fetchall()
     if not tasks:
-        return ReconcileInfo(tasks_checked=0, steps_recovered=0, detail_ref=None)
+        return ReconcileInfo(
+            tasks_checked=0,
+            steps_recovered=0,
+            detail_ref=None,
+            effects_checked=len(effects),
+            verdict=verdict,
+        )
 
     recovered = 0
     recovered_tasks: list[str] = []
@@ -154,13 +169,15 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
             continue
 
         for step in expired:
+            budget = STEP_ATTEMPT_BUDGET.get(step["kind"], DEFAULT_STEP_ATTEMPT_BUDGET)
+            retryable = step["attempt_count"] < budget
             conn.execute(
                 """
                 UPDATE attempt
-                   SET ended_at = now(), error_class = 'process_died', retryable = true
+                   SET ended_at = now(), error_class = 'process_died', retryable = %s
                  WHERE step_id = %s AND ended_at IS NULL
                 """,
-                (step["id"],),
+                (retryable, step["id"]),
             )
             conn.execute(
                 "UPDATE step SET state = 'failed', ended_at = now(), lease_expires_at = NULL "
@@ -173,6 +190,7 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
                     "stage": step["stage"],
                     "attempt_count": step["attempt_count"],
                     "lease_seq": step["lease_seq"],
+                    "retryable": retryable,
                 }
             )
 
@@ -180,7 +198,11 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
             step["attempt_count"] < STEP_ATTEMPT_BUDGET.get(step["kind"], DEFAULT_STEP_ATTEMPT_BUDGET)
             for step in expired
         )
-        if task["state"] == "queued" or not budget_left:
+        if task["state"] == "parked":
+            # Already parked: the lease loss is recorded on the step and the attempt; re-parking
+            # would raise (T-17 does not apply from `parked`) and would brick the start.
+            parked_tasks[task["id"]] = task["park_reason"] or "parked"
+        elif task["state"] == "queued" or not budget_left:
             park_reason = "reconcile" if task["state"] == "queued" else "lease"
             reason = (
                 "restart: a queued task held a running step with no live lease"
@@ -197,12 +219,27 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
             )
             parked_tasks[task["id"]] = park_reason
         else:
-            # No state change: the task keeps its state and resumes at the step boundary. The
-            # attempt row and this pass's event are the record (invariants 1 and 9).
             resumed_tasks.append(task["id"])
 
         recovered += len(expired)
         recovered_tasks.append(task["id"])
+
+    # An effect left in `requested` cannot be read in E0: park its task and say the verdict.
+    for row in requested_effects:
+        current = conn.execute(
+            "SELECT state, park_reason FROM task WHERE id = %s", (row["task_id"],)
+        ).fetchone()
+        if current is None or current["state"] in ("closed", "parked"):
+            continue
+        lifecycle.perform(
+            conn,
+            row["task_id"],
+            "T-17",
+            actor="system",
+            reason=f"reconcile: effect {row['id']} is in 'requested' and E0 has no effect reader",
+            park_reason="reconcile",
+        )
+        parked_tasks[row["task_id"]] = "reconcile"
 
     detail = {
         "tasks_checked": len(tasks),
@@ -212,7 +249,9 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
         "resumed_task_ids": resumed_tasks,
         "parked_tasks": parked_tasks,
         "recovered_steps": detail_steps,
-        "effects_checked": 0,
+        "effects_checked": len(effects),
+        "requested_effects": [row["id"] for row in requested_effects],
+        "verdict": verdict,
         "at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     artifact = register_artifact(
@@ -228,8 +267,9 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
         type="reconcile.completed",
         actor="system",
         payload={
-            "verdict": "consistent",
-            "effects_checked": 0,
+            "verdict": verdict,
+            "effects_checked": len(effects),
+            "requested_effects": len(requested_effects),
             "tasks_checked": len(tasks),
             "recovered_steps": recovered,
             "resumed_tasks": len(resumed_tasks),
@@ -243,7 +283,49 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
         detail_ref=artifact.id,
         tasks_resumed=len(resumed_tasks),
         tasks_parked=len(parked_tasks),
+        effects_checked=len(effects),
+        verdict=verdict,
     )
+
+
+def invalidate_stale_approvals(conn: psycopg.Connection, policy_version: str) -> int:
+    """Invalidate every approval whose `policy_version` is not the config now in force.
+
+    The E0 brief's observable: "a config change changes `policy_version` and invalidates pending
+    approvals". The check is a comparison against the loaded hash, not a clock (D-047); deciding a
+    row and the row's own `invalidated_by`/`invalidated_at` are the only columns it touches.
+    """
+    rows = conn.execute(
+        """
+        SELECT a.id, a.task_id, a.policy_version, t.data_class
+          FROM approval AS a JOIN task AS t ON t.id = a.task_id
+         WHERE a.policy_version <> %s AND a.invalidated_by IS NULL
+         ORDER BY a.id
+         FOR UPDATE OF a
+        """,
+        (policy_version,),
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            "UPDATE approval SET invalidated_by = 'policy_change', invalidated_at = now() "
+            "WHERE id = %s",
+            (row["id"],),
+        )
+        eventlog.append(
+            conn,
+            type="approval.invalidated",
+            actor="system",
+            data_class=row["data_class"],
+            task_id=row["task_id"],
+            payload={
+                "approval_id": row["id"],
+                "cause": "policy_change",
+                "field": "policy_version",
+                "old": row["policy_version"],
+                "new": policy_version,
+            },
+        )
+    return len(rows)
 
 
 def boot(
@@ -276,6 +358,7 @@ def boot(
             "policy_selftest_checks": len(selftest.checks),
         },
     )
+    invalidated = invalidate_stale_approvals(conn, loaded.policy_version)
     reconciled = reconcile_open_tasks(conn)
     conn.commit()
     chain_after = eventlog.verify_tail(conn)
@@ -294,6 +377,7 @@ def boot(
         selftest_ok=selftest.ok,
         selftest_checks=len(selftest.checks),
         selftest_detail=tuple(f"{check.name}: {check.detail}" for check in selftest.checks),
+        invalidated_approvals=invalidated,
     )
 
 
@@ -312,6 +396,13 @@ def announce(report: BootReport) -> str:
         reconcile += f", {report.reconcile.tasks_resumed} resumed"
     if report.reconcile.tasks_parked:
         reconcile += f", {report.reconcile.tasks_parked} parked"
+    if report.reconcile.effects_checked or report.reconcile.verdict != "consistent":
+        reconcile += (
+            f"; effect verdict {report.reconcile.verdict} "
+            f"({report.reconcile.effects_checked} effect row(s) checked)"
+        )
+    if report.invalidated_approvals:
+        reconcile += f", {report.invalidated_approvals} stale approval(s) invalidated (policy_change)"
     return "\n".join(
         [
             f"platform     autonomus {report.platform_version} (python {report.python_version})",

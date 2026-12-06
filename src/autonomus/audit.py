@@ -124,6 +124,10 @@ _APPROVAL_EVIDENCE_TASK_FIELDS: tuple[str, ...] = (
     "created_at",
 )
 APPROVAL_EVENT_PREFIX = "approval."
+#: Events that are bookkeeping, not evidence: a task transitioning (parking at the gate,
+#: resuming, being claimed) must NOT change the evidence an approval is bound to. The
+#: review found that a park after a request made the approval stale immediately.
+NON_EVIDENCE_EVENTS: tuple[str, ...] = ("task.transitioned",)
 #: Artifact kinds that are renderings of the record, never evidence of the change.
 RENDERING_ARTIFACT_KINDS: tuple[str, ...] = ("audit_export", "packet")
 
@@ -220,7 +224,9 @@ def build_packet(conn: psycopg.Connection, task_id: str) -> dict[str, Any]:
         "SELECT * FROM event WHERE task_id = %s ORDER BY seq", (task_id,)
     ).fetchall()
     artifacts = conn.execute(
-        "SELECT * FROM artifact WHERE task_id = %s ORDER BY created_at, id", (task_id,)
+        "SELECT * FROM artifact WHERE task_id = %s AND redaction_state <> 'quarantined' "
+        "ORDER BY created_at, id",
+        (task_id,),
     ).fetchall()
     tip = eventlog.tip(conn)
     return {
@@ -244,12 +250,12 @@ def build_evidence(conn: psycopg.Connection, task_id: str) -> dict[str, Any]:
         raise Refusal(ARTIFACT_INVALID, f"task {task_id} does not exist, so it has no evidence set")
     events = conn.execute(
         "SELECT seq, type, at, actor, data_class, payload, prev_hash, hash FROM event "
-        "WHERE task_id = %s AND type NOT LIKE %s ORDER BY seq",
-        (task_id, f"{APPROVAL_EVENT_PREFIX}%"),
+        "WHERE task_id = %s AND type NOT LIKE %s AND type <> ALL(%s) ORDER BY seq",
+        (task_id, f"{APPROVAL_EVENT_PREFIX}%", list(NON_EVIDENCE_EVENTS)),
     ).fetchall()
     artifacts = conn.execute(
         "SELECT id, kind, data_class, uri, sha256, bytes FROM artifact "
-        "WHERE task_id = %s AND kind <> ALL(%s) ORDER BY id",
+        "WHERE task_id = %s AND kind <> ALL(%s) AND redaction_state <> 'quarantined' ORDER BY id",
         (task_id, list(RENDERING_ARTIFACT_KINDS)),
     ).fetchall()
     return {

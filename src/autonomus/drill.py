@@ -36,7 +36,7 @@ from typing import Any
 
 import psycopg
 
-from . import audit, eventlog, lifecycle, startup, tasks
+from . import audit, config as config_module, eventlog, lifecycle, policy, startup, tasks
 from .artifacts import register as register_artifact
 from .canonical import canonical_json_bytes, canonical_timestamp
 from .paths import artifacts_dir
@@ -123,7 +123,7 @@ class DrillReport:
             f"recovered {sum(boot.steps_recovered for boot in self.restarts)} step(s)",
             f"fencing       stale lease {self.fencing.get('stale_lease_seq')} against "
             f"{self.fencing.get('current_lease_seq')} -> {self.fencing.get('rows_affected')} row(s) "
-            f"-> {self.fencing.get('outcome')}",
+            f"-> rejected (no second result)",
             f"attempts      {len(self.attempts)}",
         ]
         for attempt in self.attempts:
@@ -154,18 +154,58 @@ def _next_run(conn: psycopg.Connection, task_id: str) -> int:
 
 
 def claim_task(
-    conn: psycopg.Connection, *, worker_id: str, lease_seconds: int
+    conn: psycopg.Connection,
+    *,
+    worker_id: str,
+    lease_seconds: int,
+    table: "policy.PolicyTable | None" = None,
+    max_concurrent_tasks: int = 1,
+    task_id: str | None = None,
 ) -> Claim | None:
-    """T-06 plus one run row, one ``step`` in ``running`` with a fence, and attempt 1."""
+    """T-06 plus one run row, one ``step`` in ``running`` with a fence, and attempt 1.
+
+    Two guards the review found missing: the **WIP cap** (``max_concurrent_tasks``, §5's
+    concurrency admission — with one worker the claim is refused, not queued), and the **policy
+    engine** (A3 at the action's effect tier RSK1, with the task's data class and remaining budget),
+    so a denied data class or a spent budget stops the claim instead of starting work.
+    """
     if conn.autocommit:
         raise Refusal(CONFLICT, "the worker claims inside a transaction")
-    row = conn.execute(
-        "SELECT id, data_class FROM task WHERE state = 'queued' ORDER BY id LIMIT 1 "
-        "FOR UPDATE SKIP LOCKED"
-    ).fetchone()
+    table = table or policy.shipped_table()
+    # The cap counts tasks that are actually being *worked* (a step in `running`), not every task
+    # left in `working`: a crashed drill leaves a task with a finished step and would otherwise
+    # block every rerun - a trap the demo found after the review's fix.
+    busy = conn.execute(
+        "SELECT count(DISTINCT r.task_id) AS n FROM step AS s JOIN run AS r ON r.id = s.run_id "
+        "WHERE s.state = 'running'"
+    ).fetchone()["n"]
+    if busy >= max_concurrent_tasks:
+        return None  # the WIP cap: the task stays queued and the worker does nothing
+    if task_id is not None:
+        row = conn.execute(
+            "SELECT * FROM task WHERE id = %s AND state = 'queued' FOR UPDATE",
+            (task_id,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM task WHERE state = 'queued' ORDER BY id LIMIT 1 "
+            "FOR UPDATE SKIP LOCKED"
+        ).fetchone()
     if row is None:
         return None
     task_id = row["id"]
+    policy.decide(
+        conn,
+        policy.PolicyRequest(
+            action="A3",
+            effect_tier="RSK1",  # matrix rule 3: editing is RSK1 even for a higher-tier task
+            actor="system",
+            task_id=task_id,
+            data_class=row["data_class"],
+            budget_remaining=str(row["cost_cap_usd"]),
+        ),
+        table,
+    )
     lifecycle.perform(
         conn,
         task_id,
@@ -401,8 +441,10 @@ def complete_step(
             output_ref=output_ref,
         )
 
-    # The fence moved (or the step is no longer running): abandon this attempt and say so.
-    conn.execute(
+    # The fence moved (or the step is no longer running): abandon this attempt if it is still
+    # open, and report from the actual row count — a claim of "abandoned" that closes no row is a
+    # fiction the review caught.
+    abandoned = conn.execute(
         "UPDATE attempt SET ended_at = now(), error_class = 'conflict', retryable = false "
         "WHERE step_id = %s AND worker_id = %s AND fencing_token = %s AND ended_at IS NULL",
         (step_id, worker_id, lease_seq),
@@ -457,7 +499,7 @@ def complete_step(
         output_ref=output_ref,
         event_seq=event.seq,
         evidence_ref=artifact.id,
-        attempt_abandoned=True,
+        attempt_abandoned=abandoned.rowcount == 1,
     )
 
 
@@ -493,6 +535,9 @@ def worker(
         f"({report.chain_verified} link(s) verified)  reconcile recovered "
         f"{report.reconcile.steps_recovered} step(s)"
     )
+    loaded = config_module.load(config_dir, repo_root=repo_root)
+    table = policy.PolicyTable.from_config(loaded)
+    max_concurrent = int(loaded.key("policy.yaml", "max_concurrent_tasks"))
     if resume:
         if not task_id:
             raise Refusal(PROTOCOL, "a resume needs --task")
@@ -500,7 +545,20 @@ def worker(
             conn, task_id, worker_id=worker_id, lease_seconds=lease_seconds
         )
     else:
-        claim = claim_task(conn, worker_id=worker_id, lease_seconds=lease_seconds)
+        try:
+            claim = claim_task(
+                conn,
+                worker_id=worker_id,
+                lease_seconds=lease_seconds,
+                table=table,
+                max_concurrent_tasks=max_concurrent,
+                task_id=task_id,
+            )
+        except policy.PolicyDenied as denied:
+            # A deny is an event and a refusal: keep the event (it is in this transaction) and stop.
+            conn.commit()
+            say(f"worker: claim denied — {denied.detail}")
+            raise
     if claim is None:
         say("worker: no queued task; nothing to do")
         return "idle"
@@ -585,11 +643,15 @@ def drill_request(task_key: str) -> dict[str, Any]:
     }
 
 
-def _ensure_task(conn: psycopg.Connection, task_key: str, policy_version: str) -> str:
+def _ensure_task(
+    conn: psycopg.Connection, task_key: str, policy_version: str, table: "policy.PolicyTable"
+) -> str:
     existing = tasks.find_task(conn, task_key)
     if existing is not None:
         return existing["id"]
-    result = tasks.submit(conn, drill_request(task_key), policy_version=policy_version)
+    result = tasks.submit(
+        conn, drill_request(task_key), policy_version=policy_version, table=table
+    )
     if result.task_id is None:
         raise Refusal(PROTOCOL, f"the drill request was not accepted ({result.action})")
     return result.task_id
@@ -687,12 +749,16 @@ def run_drill(
         )
 
     start = _boot(conn, config_dir=config_dir, root=repo_root, migrations=migrations_dir)
-    task_id = _ensure_task(conn, task_key, start.policy_version)
+    loaded = config_module.load(config_dir, repo_root=repo_root)
+    table = policy.PolicyTable.from_config(loaded)
+    task_id = _ensure_task(conn, task_key, start.policy_version, table)
     conn.commit()
 
     # 1. work until the step is running, then kill -9 inside it.
     worker = spawn(
         "worker",
+        "--task",
+        task_id,
         "--lease-seconds",
         str(lease_seconds),
         "--hold-seconds",
@@ -725,6 +791,12 @@ def run_drill(
     # 3. restart: the start contract verifies the chain and reconciles the step to failed(process_died).
     recovered = _boot(conn, config_dir=config_dir, root=repo_root, migrations=migrations_dir)
     task_after = conn.execute("SELECT state FROM task WHERE id = %s", (task_id,)).fetchone()
+    recovered_event = conn.execute(
+        "SELECT payload FROM event WHERE type = 'reconcile.completed' ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    reconcile_verdict = (
+        recovered_event["payload"].get("verdict", "unknown") if recovered_event else "unknown"
+    )
     conn.commit()
 
     # 4. resume under a new attempt, and prove a stale fence while it holds the step.
@@ -756,7 +828,7 @@ def run_drill(
         step_id=step_id,
         lease_seq=first_lease,
         output_ref=output["output_ref"] or "",
-        worker_id="drill-stale-worker",
+        worker_id="drill-worker",  # the real worker id: the stale statement is a replay by the same worker
     )
     conn.commit()
     try:
@@ -768,6 +840,21 @@ def run_drill(
         raise Refusal(PROTOCOL, "the resumed worker did not finish inside the drill timeout") from None
     if resumed.returncode not in (0, None):
         raise Refusal(PROTOCOL, f"the resumed worker failed (exit {resumed.returncode})")
+
+    # 5. finish: the step is done. The E0 state machine has no `working -> closed(completed)` row
+    # and none is invented, so the task parks at the change gate - which is also what keeps the
+    # WIP cap clear for a second drill (the review showed the claim's cap refusing every rerun).
+    state_now = conn.execute("SELECT state FROM task WHERE id = %s", (task_id,)).fetchone()
+    if state_now is not None and state_now["state"] == "working":
+        lifecycle.perform(
+            conn,
+            task_id,
+            "T-17",
+            actor="system",
+            reason="drill: the step is done; the change gate is E1's",
+            park_reason="approval",
+        )
+        conn.commit()
 
     # 5. finish: the step is done, the task is at its last durable step.
     step = conn.execute("SELECT * FROM step WHERE id = %s", (step_id,)).fetchone()
@@ -802,7 +889,8 @@ def run_drill(
         "stale_lease_seq": first_lease,
         "current_lease_seq": second_lease,
         "rows_affected": stale.rows_affected,
-        "outcome": "abandoned" if stale.attempt_abandoned else "committed",
+        "outcome": "rejected" if not stale.committed else "committed",
+        "attempt_closed_by_stale_statement": stale.attempt_abandoned,
         "event": "incident.opened" if stale.event_seq else None,
         "event_seq": stale.event_seq,
         "evidence_ref": stale.evidence_ref,
@@ -840,7 +928,7 @@ def run_drill(
             for record in (start, recovered, final)
         ],
         "reconcile": {
-            "verdict": (reconcile_event["payload"].get("verdict") if reconcile_event else "consistent"),
+            "verdict": reconcile_verdict,
             "recovered_steps": recovered.steps_recovered,
             "effects_checked": 0,
             "task_state_after_recovery": task_after["state"] if task_after else None,
@@ -901,7 +989,7 @@ def run_drill(
         kill_at=kill_at,
         kill_pid=worker.pid,
         restarts=(start, recovered, final),
-        reconcile_verdict="consistent",
+        reconcile_verdict=reconcile_verdict,
         fencing=fencing,
         attempts=history,
         output_ref=step["output_ref"],

@@ -235,6 +235,7 @@ def cmd_intake_file(args: argparse.Namespace) -> int:
     root, config_dir, _migrations = _resolve_paths(args)
     requests = _load_requests(args.file)
     policy_version = _policy_version(config_dir, root)
+    table = _policy_table(config_dir, root)
     conn = db.connect(db.app_dsn())
     failures = 0
     try:
@@ -244,6 +245,7 @@ def cmd_intake_file(args: argparse.Namespace) -> int:
                     conn,
                     parse_request(raw),
                     policy_version=policy_version,
+                    table=table,
                 )
                 conn.commit()
             except Refusal as refusal:
@@ -323,7 +325,9 @@ def cmd_task_park(args: argparse.Namespace) -> int:
 def cmd_task_cancel(args: argparse.Namespace) -> int:
     conn = db.connect(db.app_dsn())
     try:
-        result = tasks.cancel(conn, args.task_id, note=args.note, actor=args.actor)
+        result = tasks.cancel(
+            conn, args.task_id, note=args.note, actor=args.actor, worktree=args.worktree
+        )
         conn.commit()
         print(
             f"task          {result.task_id}  {result.from_state} -> {result.to_state}"
@@ -433,7 +437,8 @@ def cmd_policy_check(args: argparse.Namespace) -> int:
         print(f"version       {decision.policy_version}")
         if decision.outcome != "allow":
             print("log           policy.decided appended")
-    return 0
+    # A gate script must not read "the gate is closed" as success: only an allow exits 0.
+    return 0 if decision.outcome == "allow" else 1
 
 
 def cmd_policy_selftest(args: argparse.Namespace) -> int:
@@ -606,6 +611,7 @@ def cmd_drill_worker(args: argparse.Namespace) -> int:
             worker_id=args.worker_id,
             lease_seconds=args.lease_seconds,
             hold_seconds=args.hold_seconds,
+            task_id=args.task_id,
         )
     finally:
         conn.close()
@@ -774,7 +780,7 @@ def _build_parser() -> argparse.ArgumentParser:
     dec.add_argument("--shown-evidence-hash", required=True, help="the evidence the human saw")
     dec.add_argument("--shown-policy-version", required=True)
     dec.add_argument("--actor", default="human:owner")
-    dec.add_argument("--spent-minutes", type=int, default=None)
+    dec.add_argument("--spent-minutes", type=int, required=True)
     dec.add_argument("--surface", default="cli")
     dec.add_argument("--override-of", default=None)
     dec.set_defaults(handler=cmd_approval_decide)
@@ -807,6 +813,7 @@ def _build_parser() -> argparse.ArgumentParser:
     drill_sub = drill_parser.add_subparsers(dest="drill_command", required=True)
     worker = drill_sub.add_parser("worker", help="claim one queued task and run the local step")
     _add_platform_args(worker)
+    worker.add_argument("--task", dest="task_id", default=None, help="claim this task (the drill names its own)")
     worker.add_argument("--worker-id", default="drill-worker")
     worker.add_argument("--lease-seconds", type=int, default=8)
     worker.add_argument("--hold-seconds", type=float, default=0.0)

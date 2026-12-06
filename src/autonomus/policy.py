@@ -45,12 +45,15 @@ events.md §4). ``decide()`` writes the event in the caller's transaction and ra
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import Any, Mapping
 
 import psycopg
 
 from . import eventlog
 from .config import RISK_TIERS
+from .taxonomy import DATA_CLASSES, is_self_change_path
 from .refusal import POLICY_DENIED, POLICY_SELFTEST_FAILED, Refusal
 
 ACTION_IDS: tuple[str, ...] = ("A1", "A2", "A3", "A4", "A5", "A6a", "A6b", "A7", "A8", "A9")
@@ -184,13 +187,38 @@ class PolicyTable:
         return self.ceilings[action][effect_tier]
 
     def launch_cell(self, action: str, effect_tier: str) -> str | None:
-        """The §5.2 launch setting, keyed by the task tier. ``A6a``/``A6b`` share the ``A6`` column."""
-        launch_action = "A6" if action in ("A6a", "A6b") else action
+        """The §5.2 launch setting, keyed by the task tier.
+
+        The launch table has **one A6 column** — "deliver/merge" — and §5.2's RSK3 cell (L0) is the
+        **merge decision**. Applying it to ``A6a`` would lower A6a@RSK3 from its L1 ceiling to L0,
+        which §5.1 contradicts ("A6a at RSK3 = L1 … a branch that feeds an RSK3 merge gate") and
+        which would be a silent change to a ceiling. So the A6 launch cell binds **A6b only**; A6a
+        is governed by its ceiling. This is recorded as a reading (docs/e0.4 §4) because the launch
+        table does not split the column.
+        """
+        if action == "A6a":
+            return None
+        launch_action = "A6" if action == "A6b" else action
         return self.launch.get(effect_tier, {}).get(launch_action)
 
     def approval_tier(self, risk_tier: str) -> str:
         """data-model.md §3.6: the presentation tier is derived, never chosen by a caller."""
         return self.approval_tiers[risk_tier]
+
+
+@lru_cache(maxsize=1)
+def shipped_table() -> "PolicyTable":
+    """The table of this checkout's configuration.
+
+    Used when a caller does not pass a table: the guard still evaluates (with the shipped policy),
+    so an omitted argument cannot switch the check off. A caller that needs a specific table (a test,
+    a migration, a second environment) passes it explicitly.
+    """
+    from . import config as config_module
+    from .paths import repo_root
+
+    root = repo_root()
+    return PolicyTable.from_config(config_module.load(root / "config", repo_root=root))
 
 
 def _combine(ceiling: str, launch: str | None) -> tuple[str, str]:
@@ -242,14 +270,38 @@ def evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
     try:
         return _evaluate(request, table)
     except Exception as exc:  # noqa: BLE001 - fail closed is the contract (FR-TOL-02)
-        return _decision(
-            request,
-            table,
+        # Every attribute here is read defensively: the failure path must not fail (the review found
+        # that `evaluate(None, table)` raised AttributeError inside this very block).
+        action = getattr(request, "action", "?")
+        tier = getattr(request, "effect_tier", "?")
+        version = getattr(table, "policy_version", "?")
+        return Decision(
             outcome="deny",
             reason=f"fail-closed: the engine could not evaluate the request ({type(exc).__name__}: {exc})",
-            grant_cell=f"{request.action}@{request.effect_tier}=?",
+            grant_cell=f"{action}@{tier}=?",
+            policy_version=version,
             rule="fail-closed",
         )
+
+
+def _invalid_actor(actor: str) -> bool:
+    """The envelope's actor forms, strict: a bare `human:` or `agent:` is not an actor."""
+    if actor in ("system", "operator"):
+        return False
+    return not any(
+        actor.startswith(prefix) and len(actor) > len(prefix)
+        for prefix in ("human:", "agent:", "external:")
+    )
+
+
+def _exhausted_budget(value: str | None) -> bool:
+    """A budget that is spent is a deny (RQ-08), not an allow with a warning."""
+    if value is None:
+        return False
+    try:
+        return Decimal(str(value)) <= 0
+    except (InvalidOperation, ValueError):
+        return True  # unparseable is not "plenty left"
 
 
 def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
@@ -257,6 +309,7 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
     tier = request.effect_tier
     actor = request.actor
 
+    # 1. Shape. A request outside the nine actions and five tiers is denied, never coerced.
     if action not in ACTION_IDS:
         return _decision(
             request,
@@ -276,53 +329,26 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
             rule="protocol",
         )
 
-    ceiling = table.cell(action, tier)
-    launch = table.launch_cell(action, tier)
-    level, note = _combine(ceiling, launch)
-    grant = _grant(action, tier, level, note)
-
-    agent = actor.startswith("agent:")
-    human = actor.startswith("human:") or actor == "operator"
-    system = actor == "system"
-    if not (agent or human or system):
+    # 2. Actor. `human:` with no id is not a human decision and must not become an allow.
+    if _invalid_actor(actor):
         return _decision(
             request,
             table,
             outcome="deny",
             reason=f"actor {actor!r} is not system, operator, human:<id> or agent:<role>",
-            grant_cell=grant,
+            grant_cell=f"{action}@{tier}=?",
             rule="protocol",
         )
+    agent = actor.startswith("agent:")
+    human = actor.startswith("human:") or actor == "operator"
+    system = actor == "system"
 
-    # FR-POL-05 / ESC-06: a self-change is never performed by the platform; a human enacts it.
-    if action == "A9" or request.self_change:
-        if agent:
-            return _decision(
-                request,
-                table,
-                outcome="deny",
-                reason=(
-                    "a self-change (policy, CI, AGENTS.md or the matrix) is not performed by an "
-                    "agent: propose it and the owner enacts it (A9, ESC-06)"
-                ),
-                grant_cell=grant,
-                rule="self-change",
-                code=SELF_CHANGE_CODE,
-                level=level,
-            )
-        return _decision(
-            request,
-            table,
-            outcome="ask",
-            reason=(
-                "a self-change is human-enacted: it is recorded at the policy_change gate and the "
-                "owner edits the file (A9, ESC-06) — the platform never writes policy"
-            ),
-            grant_cell=grant,
-            rule="self-change",
-            code=SELF_CHANGE_CODE,
-            level=level,
-        )
+    # 3. The matrix. `forbidden` (✖), `none` (—) and `out_of_scope` are denials before any other
+    #    rule: a prohibited cell cannot be rescued by a flag (matrix §5: "no level, no exception").
+    ceiling = table.cell(action, tier)
+    launch = table.launch_cell(action, tier)
+    level, note = _combine(ceiling, launch)
+    grant = _grant(action, tier, level, note)
 
     if level == "forbidden":
         return _decision(
@@ -358,6 +384,72 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
             level=level,
         )
 
+    # 4. The data class and the budget. `restricted` is refused everywhere in v1 (data-model §6);
+    #    an unknown class is malformed; a spent budget stops the action (RQ-08).
+    if request.data_class is not None and request.data_class not in DATA_CLASSES:
+        return _decision(
+            request,
+            table,
+            outcome="deny",
+            reason=f"data class {request.data_class!r} is not one of {', '.join(DATA_CLASSES)}",
+            grant_cell=grant,
+            rule="data-class",
+        )
+    if request.data_class == "restricted":
+        return _decision(
+            request,
+            table,
+            outcome="deny",
+            reason="a restricted task is refused in v1 (data-model §6, NFR-PRIV-03)",
+            grant_cell=grant,
+            rule="data-class",
+            code=PROHIBITED_CODE,
+            level=level,
+        )
+    if _exhausted_budget(request.budget_remaining):
+        return _decision(
+            request,
+            table,
+            outcome="deny",
+            reason=f"the budget is spent (budget_remaining={request.budget_remaining!r}): RQ-08",
+            grant_cell=grant,
+            rule="budget",
+            code="RQ-08",
+            level=level,
+        )
+
+    # 5. A self-change is derived from the surface, not taken on the caller's word: an A3 edit of
+    #    config/**, .github/**, AGENTS.md, prompts/** or the matrix is a self-change even when the
+    #    caller forgot to set the flag. FR-POL-05 / ESC-06.
+    if action == "A9" or request.self_change or is_self_change_path(request.path):
+        if agent or system:
+            return _decision(
+                request,
+                table,
+                outcome="deny",
+                reason=(
+                    "a self-change (policy, CI, AGENTS.md or the matrix) is not performed by an "
+                    "agent or by the platform: a human enacts it (A9, ESC-06)"
+                ),
+                grant_cell=grant,
+                rule="self-change",
+                code=SELF_CHANGE_CODE,
+                level=level,
+            )
+        return _decision(
+            request,
+            table,
+            outcome="ask",
+            reason=(
+                "a self-change is human-enacted: it is recorded at the policy_change gate and the "
+                "owner edits the file (A9, ESC-06) — the platform never writes policy"
+            ),
+            grant_cell=grant,
+            rule="self-change",
+            code=SELF_CHANGE_CODE,
+            level=level,
+        )
+
     if request.first_run and not request.approval_present:
         return _decision(
             request,
@@ -372,22 +464,25 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
             level=level,
         )
 
+    # 6. The level. An L2 grant stops before the shared effect — for the platform's own `system`
+    #    actor as well, which was the review's second blocker: a `system` A6a@RSK2 without an
+    #    approval was an allow.
     rank = _RANK[level]
+    if level == "L2" and action in SHARED_EFFECT_ACTIONS and not request.approval_present:
+        return _decision(
+            request,
+            table,
+            outcome="ask",
+            reason=(
+                "L2: the agent executes up to the shared effect; this request is the shared effect "
+                "and no approval is recorded at the gate"
+            ),
+            grant_cell=grant,
+            rule="level",
+            level=level,
+        )
     if agent:
         if rank >= _RANK["L2"]:
-            if level == "L2" and action in SHARED_EFFECT_ACTIONS and not request.approval_present:
-                return _decision(
-                    request,
-                    table,
-                    outcome="ask",
-                    reason=(
-                        "L2: the agent executes up to the shared effect; this request is the shared "
-                        "effect and no approval is recorded at the gate"
-                    ),
-                    grant_cell=grant,
-                    rule="level",
-                    level=level,
-                )
             return _decision(
                 request,
                 table,
@@ -457,7 +552,6 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
         level=level,
     )
 
-
 def _administrative(request: PolicyRequest, decision: Decision) -> bool:
     """events.md §4: an allow is narrated when it is an administrative one."""
     return (
@@ -479,7 +573,7 @@ def _event_actor(actor: str) -> str:
 def decide(
     conn: psycopg.Connection,
     request: PolicyRequest,
-    table: PolicyTable,
+    table: PolicyTable | None = None,
 ) -> Decision:
     """Evaluate, narrate a deny/ask/defer/modify (or an administrative allow), then act.
 
@@ -487,6 +581,7 @@ def decide(
     re-raised as ``PolicyDenied`` — the shared ``policy_denied`` refusal naming the business code —
     so the caller cannot continue on a deny by ignoring a return value.
     """
+    table = table or shipped_table()
     decision = evaluate(request, table)
     if decision.outcome != "allow" or _administrative(request, decision):
         payload = {

@@ -95,7 +95,7 @@ TRANSITIONS: dict[str, Transition] = {
     ),
     "T-23": Transition(
         "T-23",
-        NON_TERMINAL_STATES,
+        ("queued", "working", "verifying", "parked"),
         "closed",
         "unrecoverable precondition or environment failure",
         "the failure is classified error, not attributable to the change, and the retry budget is spent",
@@ -209,8 +209,15 @@ def perform(
             f"task {task_id} is closed ({row['outcome']}); T-20 refuses any transition from a terminal state",
         )
 
+    # A caller-supplied outcome may repeat the row's outcome, never replace it: without this,
+    # perform(T-23, outcome="completed") closed a task as completed and skipped every gate (B-3).
+    if entry.target == "closed" and outcome is not None and outcome != entry.outcome:
+        raise Refusal(
+            PROTOCOL,
+            f"{transition_id} closes with outcome {entry.outcome!r}, not {outcome!r}",
+        )
     target_park = park_reason if entry.target == "parked" else None
-    target_outcome = outcome or entry.outcome if entry.target == "closed" else None
+    target_outcome = entry.outcome if entry.target == "closed" else None
 
     # Rule 4: a replayed transition is a no-op returning the current state.
     if current == entry.target:
@@ -238,7 +245,7 @@ def perform(
             )
         target_park = park_reason
     if entry.target == "closed":
-        target_outcome = outcome or entry.outcome
+        target_outcome = entry.outcome
         if target_outcome not in ("completed", "failed", "cancelled", "refused"):
             raise Refusal(PROTOCOL, f"{transition_id}: a valid outcome is required")
 

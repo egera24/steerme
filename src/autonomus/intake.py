@@ -43,6 +43,7 @@ from . import acgrammar
 from .canonical import canonical_json_bytes
 from .refusal import PROTOCOL, Refusal
 from .taxonomy import (
+    AMBIGUITY_CLASSES,
     ANSWERABLE_FIELDS,
     DATA_CLASSES,
     DEFAULT_DATA_CLASS,
@@ -427,8 +428,15 @@ def parse_request(data: Any) -> IntakeRequest:
     if data.get("ambiguity") is not None:
         amb = _as_mapping(data["ambiguity"], "ambiguity")
         _known_keys(amb, {"class", "readings", "costs"}, "ambiguity")
+        klass = _as_str(_require(amb, "class", "ambiguity"), "ambiguity.class")
+        if klass not in AMBIGUITY_CLASSES:
+            raise Refusal(
+                PROTOCOL,
+                f"ambiguity.class {klass!r} is not one of {', '.join(AMBIGUITY_CLASSES)}",
+                detail="an unknown ambiguity class is a malformed request, not a fact the rules can map",
+            )
         ambiguity = Ambiguity(
-            klass=_as_str(_require(amb, "class", "ambiguity"), "ambiguity.class"),
+            klass=klass,
             readings=_as_str_list(amb.get("readings"), "ambiguity.readings"),
             costs=_as_str_list(amb.get("costs"), "ambiguity.costs"),
         )

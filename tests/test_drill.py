@@ -234,11 +234,14 @@ def test_the_drill_runs_kill_restart_reconcile_resume_and_fences(app_conn, owner
     )
     assert report.effect_rows == 0
     assert report.fencing["rows_affected"] == 0
-    assert report.fencing["outcome"] == "abandoned"
+    assert report.fencing["outcome"] == "rejected"
+    # The killed attempt was already closed as process_died, so the stale statement closes no row.
+    assert report.fencing["attempt_abandoned"] is False
+    assert report.fencing["attempt_closed_by_stale_statement"] is False
     assert report.fencing["event"] == "incident.opened"
     assert len(report.attempts) == 2
     assert [attempt["error_class"] for attempt in report.attempts] == ["process_died", None]
-    assert report.task_state == "working"
+    assert report.task_state == "parked"
     assert report.output_ref is not None
     assert report.output_sha256 is not None and len(report.output_sha256) == 64
     # The chain verified at each restart, the export re-verifies on read, and the drill artifact's

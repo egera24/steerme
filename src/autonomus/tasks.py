@@ -27,7 +27,7 @@ from typing import Any
 
 import psycopg
 
-from . import eventlog, lifecycle
+from . import eventlog, lifecycle, policy
 from .artifacts import ArtifactRef
 from .artifacts import register as register_artifact
 from .canonical import canonical_json_bytes, canonical_timestamp
@@ -277,6 +277,7 @@ def submit(
     request: IntakeRequest | dict[str, Any],
     *,
     policy_version: str,
+    table: policy.PolicyTable | None = None,
     actor: str | None = None,
 ) -> SubmitResult:
     """Evaluate and persist one intake request in the caller's transaction.
@@ -290,9 +291,27 @@ def submit(
             "intake must run inside a transaction: the task row and its events commit together "
             "(data-model.md §10 invariant 1)",
         )
+    table = table or policy.shipped_table()
     typed = request if isinstance(request, IntakeRequest) else parse_request(request)
     decision = evaluate(typed)
     requester = actor or f"human:{typed.requested_by or typed.owner}"
+
+    # T-01/T-03/T-04's policy guard, at the one point that creates work: A1 at the task's tier,
+    # through the engine, before any row is written. A deny raises (its policy.decided event is in
+    # the caller's transaction) and no task exists — the review found this guard was never called.
+    if decision.accepted or decision.readiness == "ASK":
+        policy.decide(
+            conn,
+            policy.PolicyRequest(
+                action="A1",
+                effect_tier=decision.risk_tier,
+                actor=requester,
+                data_class=typed.store_data_class,
+                budget_remaining=str(typed.caps.cost_usd),
+                gate="intake_triage",
+            ),
+            table,
+        )
 
     existing_task = find_task(conn, typed.task_key)
     prior_events = _intake_events(conn, typed.task_key)
@@ -579,9 +598,14 @@ def park(
 
 
 def cancel(
-    conn: psycopg.Connection, task_id: str, *, note: str, actor: str = "human:owner"
+    conn: psycopg.Connection,
+    task_id: str,
+    *,
+    note: str,
+    actor: str = "human:owner",
+    worktree: str = "none",
 ) -> lifecycle.TransitionResult:
-    """T-18: a parked task to ``closed(cancelled)``; no workspace exists, so ``worktree=none``."""
+    """T-18: a parked task to ``closed(cancelled)``; the worktree action is recorded, not assumed."""
     return lifecycle.perform(
         conn,
         task_id,
@@ -589,7 +613,7 @@ def cancel(
         actor=actor,
         reason=note,
         outcome="cancelled",
-        worktree="none",
+        worktree=worktree,
     )
 
 

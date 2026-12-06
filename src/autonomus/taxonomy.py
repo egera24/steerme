@@ -60,6 +60,9 @@ VERIFICATION_PROFILE_NAMES: tuple[str, ...] = (
 
 REVIEW_TIERS: tuple[str, ...] = ("mechanical_only", "second_model", "code_review", "human_optional")
 
+#: task-taxonomy.md §4.4 — the closed set of declared ambiguity classes (an unknown one is not a fact).
+AMBIGUITY_CLASSES: tuple[str, ...] = ("AMB-1", "AMB-2", "AMB-3", "AMB-4", "AMB-5")
+
 
 def risk_rank(tier: str) -> int:
     """The ordering of a risk tier; an unknown tier is a caller bug, never coerced."""
@@ -441,7 +444,25 @@ FAIL_UP_PATH_TRIGGERS: tuple[FailUpTrigger, ...] = (
     ),
     FailUpTrigger(
         "agent or policy configuration",
-        ("AGENTS.md", "**/AGENTS.md", "prompts/**", "**/prompts/**", "**/lanes.yaml", "**/lanes.yml"),
+        (
+            "AGENTS.md",
+            "**/AGENTS.md",
+            "prompts/**",
+            "**/prompts/**",
+            "**/lanes.yaml",
+            "**/lanes.yml",
+            # task-taxonomy.md §8.2 names "policy files" explicitly; data-model.md §5 lists the
+            # configuration records, so every one of them is a policy change and not an edit.
+            "config/**",
+            "**/policy.yaml",
+            "**/autonomy.yaml",
+            "**/roles.yaml",
+            "**/verification-profiles.yaml",
+            "**/isolation.yaml",
+            "**/canary.yaml",
+            "**/projects.yaml",
+            "**/context.yaml",
+        ),
         "RSK3",
         "A9 policy gate; never self-approved",
     ),
@@ -540,6 +561,30 @@ def fail_up(
         if highest is None or risk_rank("RSK3") > risk_rank(highest):
             highest = "RSK3"
     return highest, tuple(matched)
+
+
+#: §8.2 — the trigger groups whose paths mean "the platform's own policy, prompts, CI or gates".
+SELF_CHANGE_TRIGGER_NAMES: tuple[str, ...] = ("CI or hooks", "agent or policy configuration")
+
+
+def is_self_change_path(path: str | None) -> bool:
+    """Is this path a self-change surface (interfaces §9.2, FR-POL-05)?
+
+    The engine must decide this itself: a policy decision derived from the caller's flag alone can be
+    talked out of by a caller that forgets the flag (interfaces §9.2: "no policy decision is derived
+    from tool annotations, descriptions or retrieved text" — and not from a caller's claim either).
+    The patterns are the matrix's own fail-up triggers, so there is one list, not two.
+    """
+    if not path:
+        return False
+    normalised = path.replace("\\", "/").removeprefix("./")
+    if normalised.startswith("design/autonomy-gate-matrix"):
+        return True  # the matrix is owner-authored only (§5.1), wherever it lives
+    return any(
+        trigger.name in SELF_CHANGE_TRIGGER_NAMES
+        and any(_path_matches(normalised, pattern) for pattern in trigger.patterns)
+        for trigger in FAIL_UP_PATH_TRIGGERS
+    )
 
 
 # ---------------------------------------------------------------------------
