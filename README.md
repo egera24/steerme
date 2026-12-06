@@ -4,15 +4,16 @@ Implementation repository for the **Autonomus System** — an autonomous softwar
 task from intake to a reviewed, mergeable change while a human keeps authority over goals, risk, money and
 irreversible actions.
 
-**Status: E0.1 built (2026-12-06).** The first milestone of **E0 Foundations** exists: the platform that refuses
-to start on a broken configuration, a mismatched schema or a tampered event chain. It can start and stop; it has
-the seven tables and the append-only hash-chained log; it has a test for every refusal path. It does **not** yet
-have intake (E0.2), the audit export (E0.3), `decide()` and the approval record (E0.4) or the crash drill (E0.5).
-E1 and later are locked.
+**Status: E0.1–E0.3 built (2026-12-06).** The platform refuses to start on a broken configuration, a mismatched
+schema or a tampered event chain; it takes a plain-language request through a **mechanically deterministic intake**
+(`READY` / `READY-BY-TRIAGE` / `ASK` / `REFUSE(code)` with the 11 coded refusals), writes the task and its events in
+one transaction, guards every state transition, and exports one task's audit packet, re-verified on read. It does
+**not** yet have `decide()` and the approval record (E0.4) or the crash drill (E0.5). E1 and later are locked.
 
 - Planning workspace (local, not this repo): `C:\Python Projects\AI Coding\Autonomus System`
 - Reference architecture and decisions live there (`DECISIONS.md`, `design/`, `docs/`, `research/notes/`).
-- What is in this repository, and why: `docs/e0.1-startup.md`.
+- What is in this repository, and why: `docs/e0.1-startup.md` (startup), `docs/e0.2-intake-and-record.md` (intake,
+  the transition guard, the audit export).
 
 ## Run it
 
@@ -25,16 +26,21 @@ uv run autonomus migrate                                   # apply the schema (o
 uv run autonomus start --boot-only                         # run the start contract, print the versions, exit
 uv run autonomus start                                     # run the platform; Ctrl+C or the next command stops it
 uv run autonomus stop
-uv run pytest                                              # 59 tests, behaviour against the real store
+uv run autonomus intake file --file tests/fixtures/intake-requests.json   # the fixture table: 4 states, 11 codes
+uv run autonomus task list                                # query
+uv run autonomus task park T-000001 --reason approval --note "waiting for the change gate"
+uv run autonomus task cancel T-000001 --note "owner cancelled"
+uv run autonomus audit export T-000001                    # one task's packet, re-verified on read
+uv run pytest                                              # 168 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:
 
 ```text
-platform     autonomus 0.1.0 (python 3.14.5)
+platform     autonomus 0.2.0 (python 3.14.5)
 postgres     16.16 (autonomus_app@autonomus, port 5433)
 config       policy_version 112d021156d6ae04 (files_hash 112d021156d6ae04..., policy.yaml c1cfc816ea5e6736)
-schema       version 1 (1 of 1 migration(s) applied)
+schema       version 3 (3 of 3 migration(s) applied)
 chain        tip seq 2, 1 link(s) verified before start
 reconcile    0 open task(s)
 status       started (pid 12345); Ctrl+C or 'autonomus stop' stops it
@@ -61,11 +67,14 @@ REFUSED [CONFIG_KEY_UNKNOWN]: policy.yaml: unknown key 'max_concurent_tasks'
 ## Layout
 
 ```text
-src/autonomus/      cli, config loader, migration runner, event log, startup contract, artifacts
-migrations/         numbered forward-only SQL (0001: the seven tables, the log, its permissions)
+src/autonomus/      cli, config loader, migration runner, event log, startup contract, artifacts,
+                    taxonomy, AC grammar, intake decision, task service, transition guard, audit export
+migrations/         numbered forward-only SQL (0001 the seven tables + log + permissions, immutable;
+                    0002 the task id sequence and lookup index; 0003 the chain's position from the chain)
 config/             git-tracked configuration; `policy_version` is its hash
 infra/postgres/     the dedicated store's compose file and one-time bootstrap
-tests/              behaviour tests: config, migrations, chain, startup, CLI (real database)
+tests/              behaviour tests (real database) + the intake fixture table
+tests/fixtures/     intake-requests.json — the demo table: four readiness states, every refusal code
 docs/               implementation pointers (canonical design stays in the planning workspace)
 ```
 
