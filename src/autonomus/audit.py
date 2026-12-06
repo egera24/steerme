@@ -90,6 +90,43 @@ _IMMUTABLE_TASK_FIELDS: tuple[str, ...] = (
     "created_at",
 )
 
+#: The evidence set an approval is bound to (E0.4). Design decision, recorded in
+#: docs/e0.4-policy-approval-and-drill.md: the packet is a *rendering* — it embeds its own
+#: generation time, the chain tip, the task's current state and the export artifact itself, all of
+#: which move for reasons that are not evidence. The hash an approval stores is therefore the hash
+#: of the evidence set: the task's decision-relevant fields, its events **without** the approval
+#: records, and its substantive artifacts (renderings excluded).
+_APPROVAL_EVIDENCE_TASK_FIELDS: tuple[str, ...] = (
+    "id",
+    "task_key",
+    "kind",
+    "parent_task_id",
+    "depends_on",
+    "project_id",
+    "repo_id",
+    "base_commit",
+    "request_ref",
+    "acceptance_ref",
+    "task_class",
+    "admission_path",
+    "readiness_state",
+    "size_est",
+    "risk_tier",
+    "risk_reason",
+    "risk_escalated_by",
+    "data_class",
+    "lane_set",
+    "delivery_target",
+    "cost_cap_usd",
+    "wall_cap_s",
+    "human_cap_min",
+    "stop_rule",
+    "created_at",
+)
+APPROVAL_EVENT_PREFIX = "approval."
+#: Artifact kinds that are renderings of the record, never evidence of the change.
+RENDERING_ARTIFACT_KINDS: tuple[str, ...] = ("audit_export", "packet")
+
 _EVENT_FIELDS: tuple[str, ...] = (
     "seq",
     "event_id",
@@ -198,6 +235,48 @@ def build_packet(conn: psycopg.Connection, task_id: str) -> dict[str, Any]:
             "events_in_packet": len(events),
         },
     }
+
+
+def build_evidence(conn: psycopg.Connection, task_id: str) -> dict[str, Any]:
+    """The approval evidence set: what a human's decision is bound to (see the module constant)."""
+    task = conn.execute("SELECT * FROM task WHERE id = %s", (task_id,)).fetchone()
+    if task is None:
+        raise Refusal(ARTIFACT_INVALID, f"task {task_id} does not exist, so it has no evidence set")
+    events = conn.execute(
+        "SELECT seq, type, at, actor, data_class, payload, prev_hash, hash FROM event "
+        "WHERE task_id = %s AND type NOT LIKE %s ORDER BY seq",
+        (task_id, f"{APPROVAL_EVENT_PREFIX}%"),
+    ).fetchall()
+    artifacts = conn.execute(
+        "SELECT id, kind, data_class, uri, sha256, bytes FROM artifact "
+        "WHERE task_id = %s AND kind <> ALL(%s) ORDER BY id",
+        (task_id, list(RENDERING_ARTIFACT_KINDS)),
+    ).fetchall()
+    return {
+        "task": _project(task, _APPROVAL_EVIDENCE_TASK_FIELDS),
+        "events": [
+            {
+                "seq": event["seq"],
+                "type": event["type"],
+                "at": canonical_timestamp(event["at"]),
+                "actor": event["actor"],
+                "data_class": event["data_class"],
+                "payload": _jsonable(event["payload"]),
+                "prev_hash": event["prev_hash"],
+                "hash": event["hash"],
+            }
+            for event in events
+        ],
+        "artifacts": [
+            {key: _jsonable(artifact[key]) for key in ("id", "kind", "data_class", "uri", "sha256", "bytes")}
+            for artifact in artifacts
+        ],
+    }
+
+
+def approval_evidence_hash(conn: psycopg.Connection, task_id: str) -> str:
+    """The evidence hash an approval row stores and ``approval check`` recomputes."""
+    return hashlib.sha256(canonical_json_bytes(build_evidence(conn, task_id))).hexdigest()
 
 
 def export(conn: psycopg.Connection, task_id: str) -> ExportResult:

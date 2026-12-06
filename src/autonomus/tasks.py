@@ -32,7 +32,7 @@ from .artifacts import ArtifactRef
 from .artifacts import register as register_artifact
 from .canonical import canonical_json_bytes, canonical_timestamp
 from .intake import Decision, IntakeRequest, evaluate, parse_request, refusal_record
-from .refusal import CONFLICT, Refusal
+from .refusal import CONFLICT, PROTOCOL, Refusal
 from .taxonomy import code_record
 
 WORKFLOW_VERSION = "wf-e0.2"
@@ -593,6 +593,85 @@ def cancel(
     )
 
 
+@dataclass(frozen=True)
+class RetierResult:
+    task_id: str
+    from_tier: str
+    to_tier: str
+    trigger: str
+    event_seq: int
+
+
+def retier(
+    conn: psycopg.Connection,
+    task_id: str,
+    *,
+    tier: str,
+    trigger: str,
+    actor: str = "system",
+    evidence_ref: str | None = None,
+) -> RetierResult:
+    """Raise a task's risk tier at a fail-up checkpoint (``events.md`` ``task.retiered``).
+
+    AM-001 §2 rule 1 / ``task-taxonomy.md`` §8.2: the tier **may only be raised**, the trigger is a
+    path or content fact, and the record says both. ``review.py``/the diff do not exist in E0, so the
+    trigger is supplied by the caller; the mechanical fail-up itself is ``taxonomy.fail_up``.
+    """
+    from .taxonomy import RISK_TIERS, risk_rank
+
+    if conn.autocommit:
+        raise Refusal(CONFLICT, "a retier must run inside a transaction (data-model.md §10 invariant 1)")
+    if tier not in RISK_TIERS:
+        raise Refusal(PROTOCOL, f"tier {tier!r} is not one of {', '.join(RISK_TIERS)}")
+    if not trigger.strip():
+        raise Refusal(PROTOCOL, "a retier needs the trigger that raised the tier")
+    row = conn.execute("SELECT * FROM task WHERE id = %s FOR UPDATE", (task_id,)).fetchone()
+    if row is None:
+        raise Refusal(CONFLICT, f"task {task_id} does not exist")
+    if row["state"] == "closed":
+        raise Refusal(CONFLICT, f"task {task_id} is closed; a closed task cannot be re-tiered")
+    if risk_rank(tier) <= risk_rank(row["risk_tier"]):
+        raise Refusal(
+            CONFLICT,
+            f"task {task_id} is {row['risk_tier']}; the tier may only be raised, not lowered",
+        )
+    conn.execute(
+        "UPDATE task SET risk_tier = %s, risk_escalated_by = %s, updated_at = now() WHERE id = %s",
+        (tier, trigger.strip(), task_id),
+    )
+    payload = {
+        "from": row["risk_tier"],
+        "to": tier,
+        "trigger": trigger.strip(),
+    }
+    if evidence_ref:
+        payload["evidence_ref"] = evidence_ref
+    event = eventlog.append(
+        conn,
+        type="task.retiered",
+        actor=actor if _valid_actor(actor) else "system",
+        data_class=row["data_class"],
+        task_id=task_id,
+        payload=payload,
+    )
+    return RetierResult(
+        task_id=task_id,
+        from_tier=row["risk_tier"],
+        to_tier=tier,
+        trigger=trigger.strip(),
+        event_seq=event.seq,
+    )
+
+
+def _valid_actor(actor: str) -> bool:
+    if actor in ("system", "policy", "operator"):
+        return True
+    return any(
+        actor.startswith(prefix) and len(actor) > len(prefix)
+        for prefix in ("human:", "agent:", "external:")
+    )
+
+
 def describe_task(row: dict[str, Any]) -> str:
     """The console's task view: the row a human needs, in a stable order."""
     return "\n".join(
@@ -640,6 +719,7 @@ def decision_json(decision: Decision) -> str:
 
 
 __all__ = [
+    "RetierResult",
     "SubmitResult",
     "WORKFLOW_VERSION",
     "cancel",
@@ -649,6 +729,7 @@ __all__ = [
     "get_task",
     "list_tasks",
     "park",
+    "retier",
     "submit",
     "task_artifacts",
     "task_events",

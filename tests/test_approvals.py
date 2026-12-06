@@ -1,0 +1,463 @@
+"""The acceptance record: the approval row, its validity, and the gate-side RQ-11 path (E0.4).
+
+Behaviour against the real store: AC-E0-11's four sentences (an unchanged hash stays valid with no
+expiry; a changed hash invalidates; a config change invalidates; silence holds) and AM-002's
+``reviewer_unavailable`` act.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from autonomus import approvals, audit, config, policy
+from autonomus.artifacts import register as register_artifact
+from autonomus.canonical import canonical_json_bytes
+from autonomus.paths import repo_root
+from autonomus.policy import PolicyTable
+from autonomus.refusal import CONFLICT, POLICY_DENIED, PROTOCOL, Refusal
+from conftest import CONFIG_DIR, seed_task
+
+OWNER = "human:owner"
+
+
+@pytest.fixture()
+def table() -> PolicyTable:
+    return PolicyTable.from_config(config.load(CONFIG_DIR, repo_root=repo_root()))
+
+
+@pytest.fixture()
+def task(app_conn, owner_conn, aut_home) -> str:
+    seed_task(owner_conn)
+    owner_conn.commit()
+    return "T-000123"
+
+
+@pytest.fixture()
+def parked(app_conn, owner_conn, aut_home) -> str:
+    seed_task(owner_conn, state="parked", park_reason="approval")
+    owner_conn.commit()
+    return "T-000123"
+
+
+def assert_refusal(code: str, call) -> Refusal:
+    with pytest.raises(Refusal) as caught:
+        call()
+    assert caught.value.code == code, caught.value.render()
+    return caught.value
+
+
+def decided(app_conn, table, task_id="T-000123", gate="change"):
+    requested = approvals.request(app_conn, task_id, gate, table=table)
+    app_conn.commit()
+    result = approvals.decide(
+        app_conn,
+        requested.approval_id,
+        actor=OWNER,
+        decision="approve",
+        reason="behaviour matches AC-1; test diff unchanged",
+        shown_evidence_hash=requested.evidence_hash,
+        shown_policy_version=requested.policy_version,
+        spent_minutes=15,
+    )
+    app_conn.commit()
+    return requested, result
+
+
+# --- request ----------------------------------------------------------------
+
+
+def test_a_request_binds_evidence_and_policy_and_derives_the_tier(app_conn, table, task):
+    requested = approvals.request(app_conn, task, "change", table=table)
+    row = app_conn.execute(
+        "SELECT * FROM approval WHERE id = %s", (requested.approval_id,)
+    ).fetchone()
+    assert row["tier"] == "batch"  # RSK1 -> batch (data-model.md §3.6)
+    assert row["surface"] == "cli"
+    assert row["decision"] is None
+    assert row["policy_version"] == table.policy_version
+    assert row["evidence_hash"] == audit.approval_evidence_hash(app_conn, task)
+    assert len(row["evidence_hash"]) == 64
+    packet = app_conn.execute(
+        "SELECT kind, sha256 FROM artifact WHERE id = %s", (row["packet_ref"],)
+    ).fetchone()
+    assert packet["kind"] == "audit_export"
+    audit.verify(app_conn, row["packet_ref"])
+
+    event = app_conn.execute(
+        "SELECT actor, payload FROM event WHERE type = 'approval.requested'"
+    ).fetchone()
+    assert event["payload"]["approval_id"] == requested.approval_id
+    assert event["payload"]["evidence_hash"] == row["evidence_hash"]
+    assert event["payload"]["policy_version"] == table.policy_version
+
+
+def test_the_presentation_tier_follows_the_risk_tier(app_conn, owner_conn, table, aut_home):
+    seed_task(owner_conn, task_id="T-000200", state="parked", risk_tier="RSK3")
+    owner_conn.commit()
+    requested = approvals.request(app_conn, "T-000200", "change", table=table)
+    row = app_conn.execute(
+        "SELECT tier FROM approval WHERE id = %s", (requested.approval_id,)
+    ).fetchone()
+    assert row["tier"] == "packet"
+
+
+def test_one_undecided_approval_per_gate(app_conn, table, task):
+    first = approvals.request(app_conn, task, "change", table=table)
+    refusal = assert_refusal(
+        CONFLICT, lambda: approvals.request(app_conn, task, "change", table=table)
+    )
+    assert first.approval_id in refusal.message
+    # A different gate is a different row.
+    other = approvals.request(app_conn, task, "plan", table=table)
+    assert other.approval_id != first.approval_id
+
+
+def test_a_decided_row_frees_the_gate_for_a_new_request(app_conn, table, task):
+    first, _ = decided(app_conn, table)
+    second = approvals.request(app_conn, task, "change", table=table)
+    assert second.approval_id != first.approval_id
+    assert len(approvals.list_approvals(app_conn, task_id=task)) == 2
+
+
+# --- decide -----------------------------------------------------------------
+
+
+def test_a_decision_needs_a_one_line_reason_and_the_shown_hash(app_conn, table, task):
+    requested = approvals.request(app_conn, task, "change", table=table)
+
+    def decide(**overrides):
+        values = {
+            "actor": OWNER,
+            "decision": "approve",
+            "reason": "fine",
+            "shown_evidence_hash": requested.evidence_hash,
+            "shown_policy_version": requested.policy_version,
+        }
+        values.update(overrides)
+        return approvals.decide(app_conn, requested.approval_id, **values)
+
+    assert_refusal(PROTOCOL, lambda: decide(reason="  "))
+    assert_refusal(PROTOCOL, lambda: decide(reason="two\nlines"))
+    assert_refusal(PROTOCOL, lambda: decide(shown_evidence_hash="0" * 64))
+    assert_refusal(PROTOCOL, lambda: decide(shown_policy_version="ffffffffffffffff"))
+    assert_refusal(POLICY_DENIED, lambda: decide(actor="agent:reviewer"))
+    assert_refusal(PROTOCOL, lambda: decide(decision="maybe"))
+
+    result = decide()
+    assert result.decision == "approve"
+    row = app_conn.execute(
+        "SELECT * FROM approval WHERE id = %s", (requested.approval_id,)
+    ).fetchone()
+    assert (row["decision"], row["decided_by"], row["spent_minutes"]) == (
+        "approve",
+        OWNER,
+        None,
+    )
+    event = app_conn.execute(
+        "SELECT actor, payload FROM event WHERE type = 'approval.decided'"
+    ).fetchone()
+    assert event["actor"] == OWNER
+    assert event["payload"]["decision"] == "approve"
+    assert event["payload"]["reason"] == "fine"
+
+
+def test_a_decided_row_is_terminal(app_conn, table, task):
+    requested, _ = decided(app_conn, table)
+    assert_refusal(
+        CONFLICT,
+        lambda: approvals.decide(
+            app_conn,
+            requested.approval_id,
+            actor=OWNER,
+            decision="reject",
+            reason="changed my mind",
+            shown_evidence_hash=requested.evidence_hash,
+            shown_policy_version=requested.policy_version,
+        ),
+    )
+
+
+def test_a_decision_whose_policy_moved_on_is_refused(app_conn, table, task):
+    requested = approvals.request(app_conn, task, "change", table=table)
+
+    def approve(current):
+        return approvals.decide(
+            app_conn,
+            requested.approval_id,
+            actor=OWNER,
+            decision="approve",
+            reason="still the same diff",
+            shown_evidence_hash=requested.evidence_hash,
+            shown_policy_version=requested.policy_version,
+            current_policy_version=current,
+        )
+
+    refusal = assert_refusal(CONFLICT, lambda: approve("ffffffffffffffff"))
+    assert "stale" in refusal.message
+    # Disposing of it is still possible, and then a new request is a new row.
+    approvals.decide(
+        app_conn,
+        requested.approval_id,
+        actor=OWNER,
+        decision="stop",
+        reason="the policy version moved; re-request",
+        shown_evidence_hash=requested.evidence_hash,
+        shown_policy_version=requested.policy_version,
+        current_policy_version="ffffffffffffffff",
+    )
+    approvals.request(app_conn, task, "change", table=table)
+
+
+# --- check: no expiry, and the three invalidators ---------------------------
+
+
+def test_an_approval_is_valid_after_ninety_days(app_conn, table, task):
+    """AC-E0-11: age is never a factor. Backdate the request; nothing else changes."""
+    requested, _ = decided(app_conn, table)
+    app_conn.execute(
+        "UPDATE approval SET requested_at = now() - interval '90 days' WHERE id = %s",
+        (requested.approval_id,),
+    )
+    app_conn.commit()
+    result = approvals.check(app_conn, requested.approval_id, table=table)
+    assert result.valid, result.reasons
+    assert result.age_days >= 90
+    assert "age" in result.render()
+
+
+def test_a_changed_evidence_set_invalidates(app_conn, table, task):
+    requested, _ = decided(app_conn, table)
+    before = approvals.check(app_conn, requested.approval_id, table=table)
+    assert before.valid
+
+    register_artifact(
+        app_conn,
+        canonical_json_bytes({"diff": "the change moved on"}),
+        kind="source_diff",
+        scope="task",
+        data_class="internal",
+        media_type="application/json",
+        task_id=task,
+    )
+    app_conn.commit()
+    after = approvals.check(app_conn, requested.approval_id, table=table)
+    assert not after.valid
+    assert not after.evidence_current
+    assert any("evidence set changed" in reason for reason in after.reasons)
+
+
+def test_a_reverted_evidence_change_makes_it_valid_again(app_conn, table, task):
+    """The check is a comparison, not a latch: only the digest decides, no expiry (D-047)."""
+    requested, _ = decided(app_conn, table)
+    app_conn.execute("UPDATE approval SET invalidated_by = NULL, invalidated_at = NULL")
+    app_conn.commit()
+    assert approvals.check(app_conn, requested.approval_id, table=table).valid
+
+
+def test_a_policy_change_invalidates(app_conn, table, task):
+    requested, _ = decided(app_conn, table)
+    moved = replace(table, policy_version="ffffffffffffffff")
+    result = approvals.check(app_conn, requested.approval_id, table=moved)
+    assert not result.valid
+    assert not result.policy_current
+    assert any("policy version moved" in reason for reason in result.reasons)
+
+
+def test_an_undecided_approval_is_not_valid_and_silence_holds(app_conn, table, task):
+    requested = approvals.request(app_conn, task, "change", table=table)
+    result = approvals.check(app_conn, requested.approval_id, table=table)
+    assert not result.valid
+    assert any("silence holds" in reason for reason in result.reasons)
+    state = app_conn.execute("SELECT state FROM task WHERE id = %s", (task,)).fetchone()["state"]
+    assert state == "queued"  # nothing proceeded
+
+
+def test_a_rejected_decision_is_not_a_valid_approval(app_conn, table, task):
+    requested = approvals.request(app_conn, task, "change", table=table)
+    approvals.decide(
+        app_conn,
+        requested.approval_id,
+        actor=OWNER,
+        decision="request_change",
+        reason="the test diff is missing the regression test",
+        shown_evidence_hash=requested.evidence_hash,
+        shown_policy_version=requested.policy_version,
+    )
+    app_conn.commit()
+    result = approvals.check(app_conn, requested.approval_id, table=table)
+    assert not result.valid
+    assert any("request_change" in reason for reason in result.reasons)
+
+
+# --- invalidate -------------------------------------------------------------
+
+
+def test_invalidate_records_the_cause_and_the_event(app_conn, table, task):
+    requested, _ = decided(app_conn, table)
+    result = approvals.invalidate(
+        app_conn,
+        requested.approval_id,
+        cause="evidence_change",
+        new_value="a" * 64,
+    )
+    app_conn.commit()
+    assert not result.replayed
+    row = app_conn.execute(
+        "SELECT invalidated_by, invalidated_at FROM approval WHERE id = %s",
+        (requested.approval_id,),
+    ).fetchone()
+    assert row["invalidated_by"] == "evidence_change"
+    assert row["invalidated_at"] is not None
+    event = app_conn.execute(
+        "SELECT payload FROM event WHERE type = 'approval.invalidated'"
+    ).fetchone()
+    assert event["payload"]["cause"] == "evidence_change"
+    assert event["payload"]["field"] == "evidence_hash"
+    assert event["payload"]["new"] == "a" * 64
+    # A second invalidation is a replay: no second event.
+    again = approvals.invalidate(app_conn, requested.approval_id, cause="evidence_change")
+    assert again.replayed
+    count = app_conn.execute(
+        "SELECT count(*) AS n FROM event WHERE type = 'approval.invalidated'"
+    ).fetchone()["n"]
+    assert count == 1
+
+
+def test_an_invalidated_approval_cannot_be_approved(app_conn, table, task):
+    requested = approvals.request(app_conn, task, "change", table=table)
+    app_conn.commit()
+    approvals.invalidate(app_conn, requested.approval_id, cause="diff_change")
+    assert_refusal(
+        CONFLICT,
+        lambda: approvals.decide(
+            app_conn,
+            requested.approval_id,
+            actor=OWNER,
+            decision="approve",
+            reason="looks fine to me",
+            shown_evidence_hash=requested.evidence_hash,
+            shown_policy_version=requested.policy_version,
+        ),
+    )
+
+
+# --- the gate-side RQ-11 (AM-002) -------------------------------------------
+
+
+def _rsk3_parked(owner_conn) -> None:
+    seed_task(
+        owner_conn,
+        task_id="T-000300",
+        state="parked",
+        park_reason="approval",
+        risk_tier="RSK3",
+        task_class="TC-10",
+    )
+    owner_conn.commit()
+
+
+def test_a_held_code_review_task_stays_held_until_the_act(app_conn, owner_conn, table, aut_home):
+    """AM-002 §3: without the owner's recorded act the task holds; it is not an RQ-11 refusal."""
+    _rsk3_parked(owner_conn)
+    requested = approvals.request(app_conn, "T-000300", "change", table=table)
+    app_conn.commit()
+    held = approvals.check(app_conn, requested.approval_id, table=table)
+    assert not held.valid and held.task_state == "parked"
+    refusals = app_conn.execute(
+        "SELECT count(*) AS n FROM event WHERE type = 'intake.refused'"
+    ).fetchone()["n"]
+    assert refusals == 0
+
+
+def test_the_reviewer_unavailable_act_turns_it_into_rq_11(app_conn, owner_conn, table, aut_home):
+    _rsk3_parked(owner_conn)
+    approvals.request(app_conn, "T-000300", "change", table=table)
+    app_conn.commit()
+
+    result = approvals.reviewer_unavailable(
+        app_conn,
+        "T-000300",
+        reviewer_mode="absent",
+        reason="I will not review this change and no agent mode is authorised",
+    )
+    app_conn.commit()
+    assert result.tier == "RSK3"
+    assert result.task_class == "TC-10"
+    assert (result.task_state, result.outcome) == ("closed", "refused")
+
+    refusal = app_conn.execute(
+        "SELECT actor, payload FROM event WHERE type = 'intake.refused'"
+    ).fetchone()
+    assert refusal["actor"] == OWNER
+    payload = refusal["payload"]
+    assert payload["code"] == "RQ-11"
+    assert payload["reviewer_mode"] == "absent"
+    assert payload["reviewer_unavailable"] is True
+    assert payload["tier"] == "RSK3"
+    assert payload["what_would_unblock"]
+    record = app_conn.execute(
+        "SELECT kind, sha256 FROM artifact WHERE id = %s", (result.evidence_ref,)
+    ).fetchone()
+    assert record["kind"] == "evidence"
+    transitions = app_conn.execute(
+        "SELECT payload FROM event WHERE type = 'task.transitioned'"
+    ).fetchone()
+    assert transitions["payload"]["outcome"] == "refused"
+    assert transitions["payload"]["transition"] == "T-24"
+
+
+def test_only_the_owner_may_record_reviewer_unavailable(app_conn, owner_conn, table, aut_home):
+    _rsk3_parked(owner_conn)
+    approvals.request(app_conn, "T-000300", "change", table=table)
+    app_conn.commit()
+    assert_refusal(
+        POLICY_DENIED,
+        lambda: approvals.reviewer_unavailable(
+            app_conn,
+            "T-000300",
+            reviewer_mode="owner",
+            reason="unavailable",
+            actor="agent:developer",
+        ),
+    )
+
+
+def test_reviewer_unavailable_needs_a_parked_code_review_task(app_conn, table, task):
+    """RSK1 is not the code_review tier, and a queued task is not at the change gate."""
+    assert_refusal(
+        CONFLICT,
+        lambda: approvals.reviewer_unavailable(
+            app_conn,
+            task,
+            reviewer_mode="owner",
+            reason="I will not review it",
+        ),
+    )
+
+
+# --- the fail-up checkpoint that produces a code_review task ----------------
+
+from autonomus import tasks  # noqa: E402  (kept beside the tests that use it)
+
+
+def test_a_retier_raises_the_tier_and_records_the_trigger(app_conn, owner_conn, table, aut_home):
+    seed_task(owner_conn, task_id="T-000400", risk_tier="RSK2")
+    owner_conn.commit()
+    result = tasks.retier(
+        app_conn, "T-000400", tier="RSK3", trigger="the diff touches migrations/0004_x.sql"
+    )
+    app_conn.commit()
+    assert (result.from_tier, result.to_tier) == ("RSK2", "RSK3")
+    row = app_conn.execute(
+        "SELECT risk_tier, risk_escalated_by FROM task WHERE id = %s", ("T-000400",)
+    ).fetchone()
+    assert row["risk_tier"] == "RSK3"
+    assert "migrations" in row["risk_escalated_by"]
+    event = app_conn.execute("SELECT payload FROM event WHERE type = 'task.retiered'").fetchone()
+    assert (event["payload"]["from"], event["payload"]["to"]) == ("RSK2", "RSK3")
+    assert_refusal(
+        CONFLICT,
+        lambda: tasks.retier(app_conn, "T-000400", tier="RSK1", trigger="a lower tier"),
+    )
