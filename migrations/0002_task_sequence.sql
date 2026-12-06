@@ -12,7 +12,7 @@
 
 -- The id generator the task service uses: `SELECT nextval('task_seq')` -> T-000123.
 CREATE SEQUENCE task_seq AS bigint START WITH 1;
-GRANT USAGE, SELECT ON SEQUENCE task_seq TO autonomus_app;
+GRANT USAGE, SELECT ON SEQUENCE task_seq TO steerme_app;
 
 -- `task_key` is the caller's idempotency key. A repeated submission is answered by reading the
 -- first intake event for that key, so the lookup is indexed (partial: intake events only).

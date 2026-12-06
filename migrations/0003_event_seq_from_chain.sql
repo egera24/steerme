@@ -3,7 +3,7 @@
 -- Why (found by the E0.2 demo, 2026-12-06): `event.seq` was `DEFAULT nextval('event_seq')`.
 -- A sequence value is not transactional, so a rolled-back append — a failing artifact write, a
 -- constraint violation, a killed process — burned a number and left a permanent numeric gap. The
--- next `autonomus start` then read that gap as CHAIN_SEQ_GAP and refused: ordinary failure could
+-- next `steerme start` then read that gap as CHAIN_SEQ_GAP and refused: ordinary failure could
 -- brick the platform.
 --
 -- `eventlog.append` now takes the position from the committed tip (`tip + 1`) under its existing

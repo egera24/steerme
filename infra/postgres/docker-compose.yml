@@ -1,7 +1,7 @@
-# Dedicated state store for the Autonomus System.
+# Dedicated state store for the SteerMe.
 #
 # Design: design/data-model.md §2.1 (planning workspace) — one dedicated container, bound to
-# 127.0.0.1:5433, volume autonomus-pgdata, independent of RouteMe's lifecycle (D-002/D-041).
+# 127.0.0.1:5433, volume steerme-pgdata, independent of RouteMe's lifecycle (D-002/D-041).
 #
 # Local, single-user posture (E0): no password is stored anywhere. The listener is bound to the
 # loopback interface only and authentication is `trust`, so there is no credential to leak and
@@ -11,15 +11,15 @@
 #   docker compose -f infra/postgres/docker-compose.yml ps
 #
 # Roles and databases are created once, by init/00-bootstrap.sql, on first initialisation of the
-# volume: `autonomus` (schema owner / migrations) and `autonomus_app` (the platform's runtime role,
+# volume: `steerme` (schema owner / migrations) and `steerme_app` (the platform's runtime role,
 # which cannot UPDATE or DELETE the event log — data-model.md §4).
 
-name: autonomus
+name: steerme
 
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: autonomus-postgres
+    container_name: steerme-postgres
     restart: unless-stopped
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
@@ -27,7 +27,7 @@ services:
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
-      - autonomus-pgdata:/var/lib/postgresql/data
+      - steerme-pgdata:/var/lib/postgresql/data
       - ./init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
@@ -37,5 +37,5 @@ services:
     stop_grace_period: 30s
 
 volumes:
-  autonomus-pgdata:
-    name: autonomus-pgdata
+  steerme-pgdata:
+    name: steerme-pgdata

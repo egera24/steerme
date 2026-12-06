@@ -388,18 +388,18 @@ CREATE TRIGGER event_no_truncate
 -- ---------------------------------------------------------------------------
 -- permissions: the runtime role writes state and appends events, and nothing else
 -- ---------------------------------------------------------------------------
-GRANT USAGE ON SCHEMA public TO autonomus_app;
+GRANT USAGE ON SCHEMA public TO steerme_app;
 
 GRANT SELECT, INSERT, UPDATE, DELETE
-    ON task, run, step, attempt, effect, approval, artifact TO autonomus_app;
+    ON task, run, step, attempt, effect, approval, artifact TO steerme_app;
 
-GRANT SELECT, INSERT ON event TO autonomus_app;
-GRANT USAGE, SELECT ON SEQUENCE event_seq TO autonomus_app;
-GRANT USAGE, SELECT ON SEQUENCE artifact_seq TO autonomus_app;
-GRANT SELECT ON schema_migration TO autonomus_app;
+GRANT SELECT, INSERT ON event TO steerme_app;
+GRANT USAGE, SELECT ON SEQUENCE event_seq TO steerme_app;
+GRANT USAGE, SELECT ON SEQUENCE artifact_seq TO steerme_app;
+GRANT SELECT ON schema_migration TO steerme_app;
 
 -- future migrations create tables/sequences as the owner; keep the runtime grants explicit
-ALTER DEFAULT PRIVILEGES FOR ROLE autonomus IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO autonomus_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE autonomus IN SCHEMA public
-    GRANT USAGE, SELECT ON SEQUENCES TO autonomus_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE steerme IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO steerme_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE steerme IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO steerme_app;
