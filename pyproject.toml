@@ -1,0 +1,32 @@
+[project]
+name = "autonomus-platform"
+version = "0.1.0"
+description = "Autonomus System — control plane (E0 Foundations)"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "psycopg[binary]>=3.2.3",
+    "PyYAML>=6.0.2",
+]
+
+[project.scripts]
+autonomus = "autonomus.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/autonomus"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "db: requires the local autonomus-postgres container (127.0.0.1:5433)",
+]

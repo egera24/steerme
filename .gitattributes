@@ -1,0 +1,6 @@
+* text=auto
+
+# Checksums of migrations and hashes of configuration are line-ending independent only if the
+# checkout is: keep these files LF on every platform.
+migrations/*.sql text eol=lf
+config/*.yaml text eol=lf

@@ -1,0 +1,10 @@
+# Policy configuration — E0.1.
+#
+# Every file under config/ is git-tracked: the platform refuses to start if one is missing or
+# untracked, and `policy_version` is the hash of the parsed content of this whole directory
+# (design/data-model.md §5; D-048).
+#
+# The schema is strict on purpose: an unknown or missing key refuses startup by name, so a typo
+# cannot silently change behaviour.
+schema_version: 1
+max_concurrent_tasks: 1
