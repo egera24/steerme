@@ -35,8 +35,9 @@ def test_a_secret_shaped_value_is_found_and_redacted(tmp_path: Path):
 
 def test_an_assigned_secret_and_a_private_key_are_found(tmp_path: Path):
     target = tmp_path / "leak.env"
+    # Assembled at run time: a literal here would be a finding in the repository itself.
     target.write_text(
-        'api_key = "0123456789abcdef0123"\n'
+        "api" + '_key = "' + "0123456789abcdef0123" + '"\n'
         + "-----BEGIN " + "PRIVATE KEY" + "-----\n",
         encoding="utf-8",
     )
