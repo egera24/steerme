@@ -12,12 +12,12 @@ from dataclasses import replace
 
 import pytest
 
-from autonomus import approvals, audit, config, drill, lifecycle, policy, secretscan, startup, tasks
-from autonomus.artifacts import register as register_artifact
-from autonomus.canonical import canonical_json_bytes
-from autonomus.paths import repo_root
-from autonomus.policy import PolicyRequest, PolicyTable
-from autonomus.refusal import CONFLICT, POLICY_DENIED, PROTOCOL, Refusal
+from steerme import approvals, audit, config, drill, lifecycle, policy, secretscan, startup, tasks
+from steerme.artifacts import register as register_artifact
+from steerme.canonical import canonical_json_bytes
+from steerme.paths import repo_root
+from steerme.policy import PolicyRequest, PolicyTable
+from steerme.refusal import CONFLICT, POLICY_DENIED, PROTOCOL, Refusal
 from conftest import CONFIG_DIR, seed_task
 
 OWNER = "human:owner"
@@ -49,7 +49,7 @@ def test_a_policy_file_edit_is_a_self_change_even_without_the_flag(table):
     )
     assert (ci.outcome, ci.code) == ("deny", "ESC-06")
     ordinary = policy.evaluate(
-        PolicyRequest(action="A3", effect_tier="RSK1", path="src/autonomus/policy.py"), table
+        PolicyRequest(action="A3", effect_tier="RSK1", path="src/steerme/policy.py"), table
     )
     assert ordinary.outcome == "allow"
 
@@ -511,7 +511,7 @@ def test_every_private_key_header_is_found(tmp_path):
 
 
 def test_policy_check_exits_nonzero_for_an_ask(app_conn, table):
-    from autonomus import cli
+    from steerme import cli
 
     code = cli.main(
         ["policy", "check", "--action", "A9", "--effect-tier", "RSK3", "--actor", "human:owner"]
@@ -540,7 +540,7 @@ def test_a_claim_can_name_its_task(app_conn, owner_conn, table, aut_home):
 
 
 def test_an_unknown_ambiguity_class_is_a_malformed_request():
-    from autonomus.intake import parse_request
+    from steerme.intake import parse_request
     from conftest import base_request
 
     with pytest.raises(Refusal) as caught:

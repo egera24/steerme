@@ -11,9 +11,9 @@ import json
 import pytest
 from conftest import base_request
 
-from autonomus import audit, eventlog, tasks
-from autonomus.intake import parse_request
-from autonomus.refusal import ARTIFACT_INVALID, CHAIN_HASH_MISMATCH, Refusal
+from steerme import audit, eventlog, tasks
+from steerme.intake import parse_request
+from steerme.refusal import ARTIFACT_INVALID, CHAIN_HASH_MISMATCH, Refusal
 
 POLICY = "0123456789abcdef"
 
@@ -52,7 +52,7 @@ def test_the_packet_holds_the_row_every_event_and_the_chain_tail(app_conn, aut_h
     result = audit.export(app_conn, task_id)
     app_conn.commit()
 
-    from autonomus.paths import aut_home as runtime_home
+    from steerme.paths import aut_home as runtime_home
 
     row = app_conn.execute(
         "SELECT uri FROM artifact WHERE id = %s", (result.artifact.id,)

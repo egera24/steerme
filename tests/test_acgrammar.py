@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from autonomus import acgrammar
-from autonomus.acgrammar import BINDING_KINDS, EXECUTABLE_BINDINGS, parse
+from steerme import acgrammar
+from steerme.acgrammar import BINDING_KINDS, EXECUTABLE_BINDINGS, parse
 
 BUG_FIX_ACS = [
     "AC-1: GIVEN the current commit WHEN `pytest tests/test_amount.py -k comma` runs THEN the exit "

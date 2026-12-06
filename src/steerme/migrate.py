@@ -6,7 +6,7 @@ an event row."
 
 Behaviour:
 
-- ``autonomus migrate`` applies every pending migration once, in one transaction per migration, and
+- ``steerme migrate`` applies every pending migration once, in one transaction per migration, and
   is idempotent: a second run applies nothing;
 - a migration whose file changed after it was applied refuses with ``SCHEMA_CHECKSUM_MISMATCH``
   (an edited migration is a replayed schema, not a new one);
@@ -14,7 +14,7 @@ Behaviour:
   ``SCHEMA_VERSION_MISMATCH`` — the schema is ahead of the code;
 - a second concurrent migration run serialises on an advisory lock.
 
-The runner runs as the schema owner (``autonomus``) and expects an autocommit connection so each
+The runner runs as the schema owner (``steerme``) and expects an autocommit connection so each
 ``with conn.transaction()`` block is a real transaction.
 """
 
@@ -184,7 +184,7 @@ def ensure_current(conn: psycopg.Connection, migrations: tuple[Migration, ...]) 
         raise Refusal(
             SCHEMA_VERSION_MISMATCH,
             f"schema version {item.version} is not applied ({len(state.pending)} migration(s) pending)",
-            detail="run 'autonomus migrate' to apply the pending migrations, then start again",
+            detail="run 'steerme migrate' to apply the pending migrations, then start again",
         )
     return state
 

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from autonomus.paths import repo_root
+from steerme.paths import repo_root
 from conftest import TEST_APP_DSN, TEST_OWNER_DSN, base_request, fixture_requests
 
 TIMEOUT = 60.0
@@ -16,16 +16,16 @@ TIMEOUT = 60.0
 
 def cli_env(tmp_path: Path) -> dict[str, str]:
     env = dict(os.environ)
-    env["AUTONOMUS_DSN"] = TEST_APP_DSN
-    env["AUTONOMUS_OWNER_DSN"] = TEST_OWNER_DSN
-    env["AUTONOMUS_HOME"] = str(tmp_path / "aut")
-    env.pop("AUTONOMUS_DEBUG", None)
+    env["STEERME_DSN"] = TEST_APP_DSN
+    env["STEERME_OWNER_DSN"] = TEST_OWNER_DSN
+    env["STEERME_HOME"] = str(tmp_path / "aut")
+    env.pop("STEERME_DEBUG", None)
     return env
 
 
 def run_cli(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-m", "autonomus", *args],
+        [sys.executable, "-m", "steerme", *args],
         capture_output=True,
         text=True,
         env=env,

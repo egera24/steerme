@@ -11,12 +11,12 @@ from dataclasses import replace
 
 import pytest
 
-from autonomus import approvals, audit, config, policy
-from autonomus.artifacts import register as register_artifact
-from autonomus.canonical import canonical_json_bytes
-from autonomus.paths import repo_root
-from autonomus.policy import PolicyTable
-from autonomus.refusal import CONFLICT, POLICY_DENIED, PROTOCOL, Refusal
+from steerme import approvals, audit, config, policy
+from steerme.artifacts import register as register_artifact
+from steerme.canonical import canonical_json_bytes
+from steerme.paths import repo_root
+from steerme.policy import PolicyTable
+from steerme.refusal import CONFLICT, POLICY_DENIED, PROTOCOL, Refusal
 from conftest import CONFIG_DIR, seed_task
 
 OWNER = "human:owner"
@@ -488,7 +488,7 @@ def test_reviewer_unavailable_needs_a_parked_code_review_task(app_conn, table, t
 
 # --- the fail-up checkpoint that produces a code_review task ----------------
 
-from autonomus import tasks  # noqa: E402  (kept beside the tests that use it)
+from steerme import tasks  # noqa: E402  (kept beside the tests that use it)
 
 
 def test_a_retier_raises_the_tier_and_records_the_trigger(app_conn, owner_conn, table, aut_home):

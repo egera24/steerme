@@ -14,7 +14,7 @@ forbidden wording; a ``human:`` binding needs a judge and a rubric of at most th
 explicit "fails if"; every failure names the offending AC.
 
 Rule 6 (``ac_self_referential``) is a *diff-time* rule — it needs the diff, which intake does not
-have — so it is deliberately not implemented here; `autonomus.verify` owns it in E1.
+have — so it is deliberately not implemented here; `steerme.verify` owns it in E1.
 """
 
 from __future__ import annotations

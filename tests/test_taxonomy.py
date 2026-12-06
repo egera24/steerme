@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from autonomus import taxonomy
-from autonomus.taxonomy import (
+from steerme import taxonomy
+from steerme.taxonomy import (
     ANSWERABLE_FIELDS,
     ESCALATIONS,
     MAX_CLARIFICATION_QUESTIONS,

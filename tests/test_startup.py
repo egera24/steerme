@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from autonomus import config, eventlog, startup
-from autonomus.paths import repo_root
-from autonomus.refusal import (
+from steerme import config, eventlog, startup
+from steerme.paths import repo_root
+from steerme.refusal import (
     CHAIN_HASH_MISMATCH,
     CONFIG_KEY_UNKNOWN,
     SCHEMA_VERSION_MISMATCH,
@@ -88,7 +88,7 @@ def test_a_tampered_chain_refuses_and_is_not_extended(app_conn, owner_conn):
 
 
 def test_reconcile_parks_a_task_with_an_orphaned_running_step(app_conn, owner_conn, tmp_path, monkeypatch):
-    monkeypatch.setenv("AUTONOMUS_HOME", str(tmp_path / "aut"))
+    monkeypatch.setenv("STEERME_HOME", str(tmp_path / "aut"))
     boot(app_conn)
     seed_task(owner_conn)
     seed_running_step(owner_conn)
@@ -135,7 +135,7 @@ def test_reconcile_parks_a_task_with_an_orphaned_running_step(app_conn, owner_co
 
 
 def test_reconcile_leaves_a_healthy_task_alone(app_conn, owner_conn, tmp_path, monkeypatch):
-    monkeypatch.setenv("AUTONOMUS_HOME", str(tmp_path / "aut"))
+    monkeypatch.setenv("STEERME_HOME", str(tmp_path / "aut"))
     boot(app_conn)
     seed_task(owner_conn)
     owner_conn.commit()

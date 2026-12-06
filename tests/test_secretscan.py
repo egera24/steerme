@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from autonomus import secretscan
-from autonomus.paths import repo_root
+from steerme import secretscan
+from steerme.paths import repo_root
 
 
 def test_the_tracked_repository_is_clean():

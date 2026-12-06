@@ -607,8 +607,8 @@ def drill_request(task_key: str) -> dict[str, Any]:
             "E0.5 crash drill: run one local, durable, effect-free step that summarises its input "
             "artifact, so a kill -9 can be survived without losing the task or duplicating an effect"
         ),
-        "project_id": "autonomus-system",
-        "repo_id": "autonomus-system",
+        "project_id": "steerme",
+        "repo_id": "steerme",
         "base_commit": "0123456789abcdef0123456789abcdef01234567",
         "data_class": "internal",
         "delivery_target": "local-only",
@@ -639,7 +639,7 @@ def drill_request(task_key: str) -> dict[str, Any]:
             "human_min": 20,
             "stop_rule": "park at 80%, cancel at 100%",
         },
-        "effect": {"paths": ["src/autonomus/drill.py"]},
+        "effect": {"paths": ["src/steerme/drill.py"]},
     }
 
 
@@ -738,7 +738,7 @@ def run_drill(
 
     def spawn(*arguments: str) -> subprocess.Popen:
         return subprocess.Popen(
-            [interpreter, "-m", "autonomus", "drill", *arguments],
+            [interpreter, "-m", "steerme", "drill", *arguments],
             cwd=str(repo_root),
             env=environment,
             stdout=subprocess.PIPE,

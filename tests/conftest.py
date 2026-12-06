@@ -1,7 +1,7 @@
 """Shared fixtures.
 
 The behavioural tests run against the real store — ``design/data-model.md`` §2.1's dedicated
-``autonomus-postgres`` container and its ``autonomus_test`` database. SQLite is allowed for unit
+``steerme-postgres`` container and its ``steerme_test`` database. SQLite is allowed for unit
 tests only (D-012), and a schema or chain refusal proven on SQLite would prove nothing; so the
 database tests skip with a clear message when the container is down, and the full E0.1 evidence run
 has it up.
@@ -24,14 +24,14 @@ import pytest
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from autonomus import migrate, paths
-from autonomus.paths import repo_root
+from steerme import migrate, paths
+from steerme.paths import repo_root
 
 TEST_OWNER_DSN = os.environ.get(
-    "AUTONOMUS_TEST_OWNER_DSN", "postgresql://autonomus@127.0.0.1:5433/autonomus_test"
+    "STEERME_TEST_OWNER_DSN", "postgresql://steerme@127.0.0.1:5433/steerme_test"
 )
 TEST_APP_DSN = os.environ.get(
-    "AUTONOMUS_TEST_DSN", "postgresql://autonomus_app@127.0.0.1:5433/autonomus_test"
+    "STEERME_TEST_DSN", "postgresql://steerme_app@127.0.0.1:5433/steerme_test"
 )
 
 #: The tracked configuration of this repository: the tests load the matrix that ships.
@@ -44,9 +44,9 @@ def _connect(dsn: str, *, autocommit: bool = False) -> psycopg.Connection:
 
 @pytest.fixture(scope="session", autouse=True)
 def _point_the_platform_at_the_test_database() -> None:
-    """Nothing in this suite may touch the development database (``autonomus``)."""
-    os.environ["AUTONOMUS_DSN"] = TEST_APP_DSN
-    os.environ["AUTONOMUS_OWNER_DSN"] = TEST_OWNER_DSN
+    """Nothing in this suite may touch the development database (``steerme``)."""
+    os.environ["STEERME_DSN"] = TEST_APP_DSN
+    os.environ["STEERME_OWNER_DSN"] = TEST_OWNER_DSN
 
 
 @pytest.fixture(scope="session")
@@ -61,7 +61,7 @@ def db_available() -> bool:
             last_error = exc
             time.sleep(0.5)
     pytest.skip(
-        f"autonomus-postgres test database is not reachable at {TEST_OWNER_DSN}: {last_error}; "
+        f"steerme-postgres test database is not reachable at {TEST_OWNER_DSN}: {last_error}; "
         "start it with: docker compose -f infra/postgres/docker-compose.yml up -d"
     )
 
@@ -115,7 +115,7 @@ def _isolated_runtime_home(tmp_path: Path, monkeypatch) -> Path:
     """Every test gets its own ``%USERPROFILE%\\aut``: no test writes to the owner's runtime home."""
     home = tmp_path / "aut-home"
     home.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("AUTONOMUS_HOME", str(home))
+    monkeypatch.setenv("STEERME_HOME", str(home))
     return home
 
 
@@ -124,7 +124,7 @@ def aut_home(tmp_path: Path, monkeypatch) -> Path:
     """Keep content-addressed artifact bytes inside the test's temporary directory."""
     home = tmp_path / "aut"
     home.mkdir()
-    monkeypatch.setenv("AUTONOMUS_HOME", str(home))
+    monkeypatch.setenv("STEERME_HOME", str(home))
     return home
 
 
@@ -163,7 +163,7 @@ def seed_task(
             data_class, delivery_target, cost_cap_usd, wall_cap_s, human_cap_min, stop_rule,
             state, park_reason, outcome, closed_at, policy_version, workflow_version, owner_id
         ) VALUES (
-            %(id)s, %(key)s, 'single', 'autonomus-system', 'autonomus-system', repeat('a', 40),
+            %(id)s, %(key)s, 'single', 'steerme', 'steerme', repeat('a', 40),
             %(request_ref)s, %(acceptance_ref)s, %(task_class)s, 'auto', 'READY', 'S',
             %(risk_tier)s,
             'fixture task', 'internal', 'local_only', 1.0000, 600, 10, 'park at 80%%, cancel at 100%%',
@@ -273,8 +273,8 @@ def base_request(**overrides) -> dict:
         "task_key": "test-ready-bugfix",
         "task_class": "TC-01",
         "intent": 'parse_amount("1,5") returns 1.5; it currently raises ValueError',
-        "project_id": "autonomus-system",
-        "repo_id": "autonomus-system",
+        "project_id": "steerme",
+        "repo_id": "steerme",
         "base_commit": BASE_COMMIT,
         "data_class": "internal",
         "delivery_target": "local-only",
@@ -305,7 +305,7 @@ def base_request(**overrides) -> dict:
             "human_min": 20,
             "stop_rule": "park at 80%, cancel at 100%",
         },
-        "effect": {"paths": ["src/autonomus/amount.py"]},
+        "effect": {"paths": ["src/steerme/amount.py"]},
     }
     request.update(overrides)
     return request

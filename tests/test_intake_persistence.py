@@ -10,8 +10,8 @@ from __future__ import annotations
 import pytest
 from conftest import base_request, fixture_requests
 
-from autonomus import eventlog, tasks
-from autonomus.intake import evaluate, parse_request
+from steerme import eventlog, tasks
+from steerme.intake import evaluate, parse_request
 
 POLICY = "0123456789abcdef"
 
@@ -84,7 +84,7 @@ def test_the_request_and_acceptance_artifacts_are_content_addressed(app_conn, au
 
     import json
 
-    from autonomus.paths import aut_home as runtime_home
+    from steerme.paths import aut_home as runtime_home
 
     request_bytes = (runtime_home() / artifacts["request"]["uri"]).read_bytes()
     payload = json.loads(request_bytes)
@@ -249,7 +249,7 @@ def test_a_refusal_creates_no_task_row_and_writes_the_record(app_conn, aut_home)
 
     import json
 
-    from autonomus.paths import aut_home as runtime_home
+    from steerme.paths import aut_home as runtime_home
 
     record = json.loads((runtime_home() / artifact["uri"]).read_text("utf-8"))
     for field in ("code", "task_key", "at_utc", "decider_role", "decider_kind",
@@ -281,7 +281,7 @@ def test_rq_11_records_the_tier_class_mode_and_unblock(app_conn, aut_home):
 
     import json
 
-    from autonomus.paths import aut_home as runtime_home
+    from steerme.paths import aut_home as runtime_home
 
     artifact = app_conn.execute(
         "SELECT * FROM artifact WHERE id = %s", (result.evidence_ref,)

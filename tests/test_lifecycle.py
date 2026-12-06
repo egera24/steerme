@@ -10,9 +10,9 @@ from __future__ import annotations
 import pytest
 from conftest import base_request
 
-from autonomus import eventlog, lifecycle, tasks
-from autonomus.intake import parse_request
-from autonomus.refusal import CONFLICT, PROTOCOL, Refusal
+from steerme import eventlog, lifecycle, tasks
+from steerme.intake import parse_request
+from steerme.refusal import CONFLICT, PROTOCOL, Refusal
 
 POLICY = "0123456789abcdef"
 

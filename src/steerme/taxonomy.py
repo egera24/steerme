@@ -1,6 +1,6 @@
 """The task taxonomy, readiness contract and coded refusals — one place.
 
-Normative sources (planning workspace ``Autonomus System``):
+Normative sources (planning workspace ``SteerMe``):
 
 - ``design/task-taxonomy.md`` §2 the enumerations, §3.2 the fourteen classes,
   §3.3 the verification profiles, §4.1 the seven readiness fields, §4.2 the readiness
@@ -9,7 +9,7 @@ Normative sources (planning workspace ``Autonomus System``):
 - ``design/data-model.md`` §2.3 the enums the store checks;
 - D-035 (class set, seven-field gate), D-038 (AC grammar), D-041 (no eighth table).
 
-This module holds data only. It decides nothing: `autonomus.intake` applies the rules. Keeping
+This module holds data only. It decides nothing: `steerme.intake` applies the rules. Keeping
 the numbers, names and codes here — and only here — is what "the 11 refusal and 10 escalation
 codes are emitted from one place" means: every refusal record is built from `REFUSALS`, so a
 code cannot be invented in a caller or spelled two ways.

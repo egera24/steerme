@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 import psycopg
 
-from autonomus import eventlog
-from autonomus.refusal import (
+from steerme import eventlog
+from steerme.refusal import (
     CHAIN_BROKEN,
     CHAIN_HASH_MISMATCH,
     CHAIN_SEQ_GAP,
@@ -176,7 +176,7 @@ def test_a_malformed_actor_is_refused(app_conn):
 
 
 def test_append_refuses_outside_a_transaction(db_available):
-    from autonomus import db
+    from steerme import db
 
     with db.connect(db.app_dsn(), autocommit=True) as autocommit_conn:
         with pytest.raises(Refusal) as caught:

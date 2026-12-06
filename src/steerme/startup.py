@@ -405,7 +405,7 @@ def announce(report: BootReport) -> str:
         reconcile += f", {report.invalidated_approvals} stale approval(s) invalidated (policy_change)"
     return "\n".join(
         [
-            f"platform     autonomus {report.platform_version} (python {report.python_version})",
+            f"platform     steerme {report.platform_version} (python {report.python_version})",
             f"postgres     {report.postgres.version} "
             f"({report.postgres.user}@{report.postgres.database}, port 5433)",
             f"config       policy_version {report.policy_version} "

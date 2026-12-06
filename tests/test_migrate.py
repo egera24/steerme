@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from autonomus import migrate
-from autonomus.paths import repo_root
-from autonomus.refusal import (
+from steerme import migrate
+from steerme.paths import repo_root
+from steerme.refusal import (
     MIGRATION_FAILED,
     SCHEMA_CHECKSUM_MISMATCH,
     SCHEMA_VERSION_MISMATCH,
@@ -122,7 +122,7 @@ def test_a_misnamed_migration_refuses(tmp_path: Path):
 
 def test_the_database_starting_from_nothing_refuses_start(owner_conn):
     """No schema at all is a version mismatch, not a crash."""
-    from autonomus import startup
+    from steerme import startup
 
     refusal = assert_refusal(
         SCHEMA_VERSION_MISMATCH,

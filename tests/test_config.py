@@ -6,8 +6,8 @@ import subprocess
 
 import pytest
 
-from autonomus import config
-from autonomus.refusal import (
+from steerme import config
+from steerme.refusal import (
     CONFIG_FILE_MISSING,
     CONFIG_KEY_MISSING,
     CONFIG_KEY_UNKNOWN,

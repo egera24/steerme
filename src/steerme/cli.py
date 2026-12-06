@@ -5,8 +5,8 @@ a PostgreSQL session advisory lock for its lifetime (the run lock), runs the sta
 then polls a stop-request file; `stop` writes that file and waits for the lock to be released. A
 crashed platform releases the lock automatically, so a restart is never blocked by stale state.
 
-E0.2 adds the console the brief asks for — ``autonomus intake submit|file`` and
-``autonomus task show|list|park|cancel`` — and E0.3 the audit export. Each mutating command opens
+E0.2 adds the console the brief asks for — ``steerme intake submit|file`` and
+``steerme task show|list|park|cancel`` — and E0.3 the audit export. Each mutating command opens
 one transaction per request and commits it, so "the task row and its events commit together" is a
 property of the console too.
 """
@@ -58,7 +58,7 @@ def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
 def _wait_until_stopped(conn: psycopg.Connection) -> int:
     stop = paths.stop_request_file()
     stop.unlink(missing_ok=True)
-    print(f"status       started (pid {os.getpid()}); Ctrl+C or 'autonomus stop' stops it", flush=True)
+    print(f"status       started (pid {os.getpid()}); Ctrl+C or 'steerme stop' stops it", flush=True)
     last_ping = time.monotonic()
     try:
         while True:
@@ -105,8 +105,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         if not db.try_run_lock(conn):
             raise Refusal(
                 PLATFORM_ALREADY_RUNNING,
-                "another Autonomus platform instance holds the run lock",
-                detail="run 'autonomus stop' to stop it; a crashed process releases the lock by itself",
+                "another SteerMe platform instance holds the run lock",
+                detail="run 'steerme stop' to stop it; a crashed process releases the lock by itself",
             )
         try:
             # The stop channel is a file under the runtime directory: prove it is writable before
@@ -667,8 +667,8 @@ def _json(payload: dict) -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="autonomus",
-        description="Autonomus System control plane (E0 Foundations).",
+        prog="steerme",
+        description="SteerMe control plane (E0 Foundations).",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -848,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
         print("status       interrupted", file=sys.stderr)
         return 130
     except Exception as exc:  # noqa: BLE001 - the last line of defence, with a code
-        if os.environ.get("AUTONOMUS_DEBUG"):
+        if os.environ.get("STEERME_DEBUG"):
             traceback.print_exc()
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 4

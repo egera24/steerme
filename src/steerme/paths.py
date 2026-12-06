@@ -3,7 +3,7 @@
 Design: ``design/data-model.md`` §2.1 — runtime files live under ``%USERPROFILE%\\aut\\`` so the
 platform never writes inside the repository. E0.1 uses ``run/`` for the stop request and
 ``artifacts/`` for content-addressed bytes. Both are overridable by environment for tests and for a
-second checkout: ``AUTONOMUS_HOME``, and ``AUTONOMUS_ROOT`` for the repository root.
+second checkout: ``STEERME_HOME``, and ``STEERME_ROOT`` for the repository root.
 """
 
 from __future__ import annotations
@@ -16,13 +16,13 @@ from .refusal import PLATFORM_ROOT_NOT_FOUND, RUN_DIR_UNAVAILABLE, Refusal
 
 def repo_root() -> Path:
     """The platform repository root (pyproject.toml + migrations/)."""
-    override = os.environ.get("AUTONOMUS_ROOT")
+    override = os.environ.get("STEERME_ROOT")
     if override:
         root = Path(override).resolve()
         if not (root / "migrations").is_dir():
             raise Refusal(
                 PLATFORM_ROOT_NOT_FOUND,
-                f"AUTONOMUS_ROOT is set to {root} but it has no migrations/ directory",
+                f"STEERME_ROOT is set to {root} but it has no migrations/ directory",
             )
         return root
     for parent in Path(__file__).resolve().parents:
@@ -37,7 +37,7 @@ def repo_root() -> Path:
 
 def aut_home() -> Path:
     """Runtime home of the platform (``%USERPROFILE%\\aut`` by default)."""
-    override = os.environ.get("AUTONOMUS_HOME")
+    override = os.environ.get("STEERME_HOME")
     return Path(override).expanduser() if override else Path.home() / "aut"
 
 
@@ -60,7 +60,7 @@ def ensure_run_dir() -> Path:
             RUN_DIR_UNAVAILABLE,
             f"cannot create the runtime directory {directory}: {exc.strerror or exc}",
             detail=(
-                "the platform needs it for the stop request; set AUTONOMUS_HOME to a writable "
+                "the platform needs it for the stop request; set STEERME_HOME to a writable "
                 "directory and try again"
             ),
         ) from exc
@@ -68,7 +68,7 @@ def ensure_run_dir() -> Path:
 
 
 def stop_request_file() -> Path:
-    """The file `autonomus stop` creates and a running platform polls for.
+    """The file `steerme stop` creates and a running platform polls for.
 
     No inbound listener exists (D-042), so a local file is the stop channel; it carries no state
     and is removed by whichever side sees it first.

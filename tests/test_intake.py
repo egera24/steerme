@@ -10,8 +10,8 @@ from __future__ import annotations
 import pytest
 from conftest import base_request, fixture_requests
 
-from autonomus.intake import evaluate, parse_request
-from autonomus.refusal import PROTOCOL, Refusal
+from steerme.intake import evaluate, parse_request
+from steerme.refusal import PROTOCOL, Refusal
 
 
 def decide(request: dict):

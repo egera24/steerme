@@ -1,10 +1,10 @@
 """Connections to the dedicated store and the process run lock.
 
-The store is the dedicated PostgreSQL 16 container ``autonomus-postgres`` bound to
+The store is the dedicated PostgreSQL 16 container ``steerme-postgres`` bound to
 ``127.0.0.1:5433`` (``design/data-model.md`` §2.1; D-041). Two roles:
 
-- ``autonomus`` — schema owner, used only by ``autonomus migrate``;
-- ``autonomus_app`` — the platform's runtime role, which has no ``UPDATE``/``DELETE`` on the event
+- ``steerme`` — schema owner, used only by ``steerme migrate``;
+- ``steerme_app`` — the platform's runtime role, which has no ``UPDATE``/``DELETE`` on the event
   log.
 
 There is no password anywhere: the listener is loopback-only and the local posture is ``trust``
@@ -23,8 +23,8 @@ from psycopg.rows import dict_row
 
 from .refusal import POSTGRES_UNREACHABLE, Refusal
 
-DEFAULT_OWNER_DSN = "postgresql://autonomus@127.0.0.1:5433/autonomus"
-DEFAULT_APP_DSN = "postgresql://autonomus_app@127.0.0.1:5433/autonomus"
+DEFAULT_OWNER_DSN = "postgresql://steerme@127.0.0.1:5433/steerme"
+DEFAULT_APP_DSN = "postgresql://steerme_app@127.0.0.1:5433/steerme"
 
 #: The single-instance run lock. PostgreSQL advisory locks are released automatically when the
 #: session ends (kill -9 included), so a crash never leaves a stale lock — unlike a pid file.
@@ -34,11 +34,11 @@ _PASSWORD_IN_DSN = re.compile(r"(//[^/@:]+):[^/@]+@")
 
 
 def owner_dsn() -> str:
-    return os.environ.get("AUTONOMUS_OWNER_DSN") or DEFAULT_OWNER_DSN
+    return os.environ.get("STEERME_OWNER_DSN") or DEFAULT_OWNER_DSN
 
 
 def app_dsn() -> str:
-    return os.environ.get("AUTONOMUS_DSN") or DEFAULT_APP_DSN
+    return os.environ.get("STEERME_DSN") or DEFAULT_APP_DSN
 
 
 def redact_dsn(dsn: str) -> str:

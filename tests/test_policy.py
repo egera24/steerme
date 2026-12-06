@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import pytest
 
-from autonomus import config, policy
-from autonomus.paths import repo_root
-from autonomus.policy import PolicyRequest, PolicyTable, evaluate
-from autonomus.refusal import POLICY_SELFTEST_FAILED, Refusal
+from steerme import config, policy
+from steerme.paths import repo_root
+from steerme.policy import PolicyRequest, PolicyTable, evaluate
+from steerme.refusal import POLICY_SELFTEST_FAILED, Refusal
 from conftest import CONFIG_DIR
 
 

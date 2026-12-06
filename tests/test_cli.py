@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from autonomus import cli, paths
-from autonomus.paths import repo_root
+from steerme import cli, paths
+from steerme.paths import repo_root
 from conftest import TEST_APP_DSN, TEST_OWNER_DSN, make_config_repo
 
 TIMEOUT = 30.0
@@ -19,16 +19,16 @@ TIMEOUT = 30.0
 
 def cli_env(tmp_path: Path) -> dict[str, str]:
     env = dict(os.environ)
-    env["AUTONOMUS_DSN"] = TEST_APP_DSN
-    env["AUTONOMUS_OWNER_DSN"] = TEST_OWNER_DSN
-    env["AUTONOMUS_HOME"] = str(tmp_path / "aut")
-    env.pop("AUTONOMUS_DEBUG", None)
+    env["STEERME_DSN"] = TEST_APP_DSN
+    env["STEERME_OWNER_DSN"] = TEST_OWNER_DSN
+    env["STEERME_HOME"] = str(tmp_path / "aut")
+    env.pop("STEERME_DEBUG", None)
     return env
 
 
 def run_cli(args: list[str], env: dict[str, str], *, timeout: float = TIMEOUT) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-m", "autonomus", *args],
+        [sys.executable, "-m", "steerme", *args],
         capture_output=True,
         text=True,
         env=env,
@@ -48,7 +48,7 @@ def test_boot_only_prints_the_versions(migrated, tmp_path):
 def test_a_broken_config_exits_three_with_a_named_refusal(migrated, tmp_path, monkeypatch, capsys):
     """In-process so the platform root can be the throwaway (tracked) config repository."""
     repo = make_config_repo(tmp_path, "schema_version: 1\nmax_concurrent_tasks: 1\noops: true\n")
-    monkeypatch.setenv("AUTONOMUS_DSN", TEST_APP_DSN)
+    monkeypatch.setenv("STEERME_DSN", TEST_APP_DSN)
     monkeypatch.setattr(paths, "repo_root", lambda: repo)
     code = cli.main(["start", "--boot-only"])
     captured = capsys.readouterr()
@@ -71,7 +71,7 @@ def eventlog_conn():
 
 
 def test_a_tampered_chain_exits_three(migrated, owner_conn, tmp_path):
-    from autonomus import eventlog
+    from steerme import eventlog
     from conftest import tamper
 
     conn = eventlog_conn()
@@ -113,7 +113,7 @@ def wait_for_line(process: subprocess.Popen, predicate: Callable[[str], bool], t
 def test_start_then_stop(migrated, tmp_path):
     env = cli_env(tmp_path)
     process = subprocess.Popen(
-        [sys.executable, "-m", "autonomus", "start"],
+        [sys.executable, "-m", "steerme", "start"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -139,15 +139,15 @@ def test_start_then_stop(migrated, tmp_path):
 def test_an_unwritable_runtime_directory_refuses_by_name(tmp_path, monkeypatch):
     import pytest
 
-    from autonomus.refusal import RUN_DIR_UNAVAILABLE, Refusal
+    from steerme.refusal import RUN_DIR_UNAVAILABLE, Refusal
 
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory", encoding="utf-8")
-    monkeypatch.setenv("AUTONOMUS_HOME", str(blocker / "aut"))
+    monkeypatch.setenv("STEERME_HOME", str(blocker / "aut"))
     with pytest.raises(Refusal) as caught:
         paths.ensure_run_dir()
     assert caught.value.code == RUN_DIR_UNAVAILABLE
-    assert "AUTONOMUS_HOME" in (caught.value.detail or "")
+    assert "STEERME_HOME" in (caught.value.detail or "")
 
 
 def test_stop_when_nothing_is_running(migrated, tmp_path):

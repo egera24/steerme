@@ -10,9 +10,9 @@ import hashlib
 
 import pytest
 
-from autonomus import drill, startup
-from autonomus.paths import repo_root
-from autonomus.refusal import CONFLICT, Refusal
+from steerme import drill, startup
+from steerme.paths import repo_root
+from steerme.refusal import CONFLICT, Refusal
 from conftest import seed_task
 
 LEASE = 60
@@ -247,8 +247,8 @@ def test_the_drill_runs_kill_restart_reconcile_resume_and_fences(app_conn, owner
     # The chain verified at each restart, the export re-verifies on read, and the drill artifact's
     # bytes still hash to its row.
     assert all(record.chain_tip_seq for record in report.restarts)
-    from autonomus import audit
-    from autonomus.paths import aut_home
+    from steerme import audit
+    from steerme.paths import aut_home
 
     audit.verify(app_conn, report.export_ref)
     report_row = app_conn.execute(
