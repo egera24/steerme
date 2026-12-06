@@ -34,24 +34,26 @@ def boot(conn, *, config_dir=None, repo_root_path=None):
 
 def test_a_good_start_reports_the_versions_it_loaded(app_conn):
     report = boot(app_conn)
+    loaded = config.load(repo_root() / "config", repo_root=repo_root())
 
     assert report.platform_version == "0.2.0"
     assert report.python_version.startswith("3.1")
     assert report.postgres.major == 16
-    assert report.schema.version == 3
+    assert report.schema.version == 4
     assert report.chain.tip_seq == 1
-    assert report.policy_version == config.load(
-        repo_root() / "config", repo_root=repo_root()
-    ).policy_version
-    assert report.config_files == (
-        ("policy.yaml", config.load(repo_root() / "config", repo_root=repo_root()).files[0].sha256[:16]),
+    assert report.policy_version == loaded.policy_version
+    assert report.config_files == tuple(
+        (item.path, item.sha256[:16]) for item in loaded.files
     )
+    assert [item.path for item in loaded.files] == ["autonomy.yaml", "policy.yaml"]
+    assert report.selftest_ok
+    assert report.selftest_checks == 5
 
     rows = app_conn.execute("SELECT type, actor, payload FROM event ORDER BY seq").fetchall()
     assert [row["type"] for row in rows] == ["config.loaded"]
     assert rows[0]["actor"] == "system"
     assert rows[0]["payload"]["policy_version"] == report.policy_version
-    assert rows[0]["payload"]["schema_version"] == 3
+    assert rows[0]["payload"]["schema_version"] == 4
     eventlog.verify_tail(app_conn)
 
 
@@ -113,7 +115,7 @@ def test_reconcile_parks_a_task_with_an_orphaned_running_step(app_conn, owner_co
     ).fetchone()
     assert transition["payload"]["to"] == "parked"
     assert transition["payload"]["park_reason"] == "reconcile"
-    assert transition["payload"]["stage"] == "implement"
+    assert transition["payload"]["transition"] == "T-17"
 
     completed = app_conn.execute(
         "SELECT payload FROM event WHERE type = 'reconcile.completed'"

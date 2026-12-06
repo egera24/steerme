@@ -1,12 +1,15 @@
-"""The startup contract: Postgres healthy → config hash → schema version → chain tail → reconcile.
+"""The startup contract: Postgres healthy → config hash → policy self-test → schema version → chain
+tail → reconcile.
 
 Every step either succeeds or raises a `Refusal` with a stable code; there is no "start anyway".
 The startup writes are one transaction: a complete start record or nothing. The ``config.loaded``
 event is appended only after the chain has been verified, so a broken chain is never extended.
 
-Normative sources: ``design/E0-handoff-brief.md`` §3 E0.1; ``design/data-model.md`` §5 (config
+Normative sources: ``design/E0-handoff-brief.md`` §3 E0.1/E0.4; ``design/data-model.md`` §5 (config
 hash), §9 (schema check, chain check, reconcile on start), §4 (event log); ``design/events.md`` §4
-(``config.loaded``, ``reconcile.completed``).
+(``config.loaded``, ``reconcile.completed``); ``design/interfaces.md`` §9.1 (the self-test runs at
+startup and a failure blocks work); ``design/state-machine.md`` §7.1–§7.2 (crash recovery and lease
+expiry: a running step with an expired lease is a failed attempt, never assumed done).
 """
 
 from __future__ import annotations
@@ -20,12 +23,16 @@ import psycopg
 
 from . import __version__
 from . import config as config_module
-from . import eventlog, migrate
+from . import eventlog, lifecycle, migrate, policy
 from .artifacts import register as register_artifact
 from .canonical import canonical_json_bytes
 from .refusal import POSTGRES_VERSION_UNSUPPORTED, Refusal
 
 REQUIRED_POSTGRES_MAJOR = 16
+
+#: state-machine.md §6.1: a step attempt budget of 2 for a model step, 3 for tool/network/gate.
+STEP_ATTEMPT_BUDGET: dict[str, int] = {"model": 2}
+DEFAULT_STEP_ATTEMPT_BUDGET = 3
 
 
 @dataclass(frozen=True)
@@ -48,6 +55,8 @@ class ReconcileInfo:
     tasks_checked: int
     steps_recovered: int
     detail_ref: str | None
+    tasks_resumed: int = 0
+    tasks_parked: int = 0
 
 
 @dataclass(frozen=True)
@@ -62,6 +71,9 @@ class BootReport:
     chain_verified: int  # links verified before the start wrote anything
     chain: eventlog.ChainStatus  # tip after the start's own events
     reconcile: ReconcileInfo
+    selftest_ok: bool = True
+    selftest_checks: int = 0
+    selftest_detail: tuple[str, ...] = ()
 
 
 def check_postgres(conn: psycopg.Connection) -> PostgresInfo:
@@ -99,12 +111,18 @@ def check_schema(
 
 
 def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
-    """Account for every non-terminal task.
+    """Account for every non-terminal task, and recover every running step with no live lease.
 
-    E0 grants no leases, so a ``run``/``step`` in ``running`` can only be an orphan of a previous
-    process. Such a step is recovered as ``failed`` (never assumed done, D-028 invariant 3) and its
-    task parks with reason ``reconcile`` — no worker exists in E0 to resume it. The pass records one
-    ``reconcile.completed`` event with a detail artifact when there is anything to report.
+    ``state-machine.md`` §7.1–§7.2 is the normative rule: a ``running`` step whose lease has expired
+    (or that never had one) is **not** assumed done — its open ``attempt`` is closed
+    ``failed(process_died)`` and the step becomes ``failed``. What happens to the task follows
+    §7.2: retry inside the step budget (the task keeps its state and the worker resumes at the step
+    boundary) or, when the budget is spent, park ``lease``. A ``queued`` task holding a running step
+    is an inconsistent record and parks ``reconcile``. A step with a **live** lease is left alone:
+    another process may be working it.
+
+    E0 has no external effects (the ``effect`` table stays empty), so the pass records
+    ``effects_checked = 0`` and the verdict ``consistent`` — there is nothing that could disagree.
     """
     tasks = conn.execute(
         "SELECT id, state, data_class FROM task WHERE state <> 'closed' ORDER BY id FOR UPDATE"
@@ -114,10 +132,15 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
 
     recovered = 0
     recovered_tasks: list[str] = []
+    resumed_tasks: list[str] = []
+    parked_tasks: dict[str, str] = {}
+    detail_steps: list[dict[str, object]] = []
+
     for task in tasks:
         steps = conn.execute(
             """
-            SELECT s.id, s.stage
+            SELECT s.id, s.stage, s.kind, s.attempt_count, s.lease_seq,
+                   (s.lease_expires_at IS NOT NULL AND s.lease_expires_at > now()) AS lease_live
               FROM step AS s
               JOIN run AS r ON r.id = s.run_id
              WHERE r.task_id = %s AND s.state = 'running'
@@ -126,34 +149,59 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
             """,
             (task["id"],),
         ).fetchall()
-        if not steps:
+        expired = [step for step in steps if not step["lease_live"]]
+        if not expired:
             continue
-        step_ids = [step["id"] for step in steps]
-        stage = steps[-1]["stage"]
-        conn.execute(
-            "UPDATE step SET state = 'failed', ended_at = now() WHERE id = ANY(%s)",
-            (step_ids,),
+
+        for step in expired:
+            conn.execute(
+                """
+                UPDATE attempt
+                   SET ended_at = now(), error_class = 'process_died', retryable = true
+                 WHERE step_id = %s AND ended_at IS NULL
+                """,
+                (step["id"],),
+            )
+            conn.execute(
+                "UPDATE step SET state = 'failed', ended_at = now(), lease_expires_at = NULL "
+                "WHERE id = %s",
+                (step["id"],),
+            )
+            detail_steps.append(
+                {
+                    "step_id": step["id"],
+                    "stage": step["stage"],
+                    "attempt_count": step["attempt_count"],
+                    "lease_seq": step["lease_seq"],
+                }
+            )
+
+        budget_left = all(
+            step["attempt_count"] < STEP_ATTEMPT_BUDGET.get(step["kind"], DEFAULT_STEP_ATTEMPT_BUDGET)
+            for step in expired
         )
-        conn.execute(
-            "UPDATE task SET state = 'parked', park_reason = 'reconcile', updated_at = now() "
-            "WHERE id = %s",
-            (task["id"],),
-        )
-        eventlog.append(
-            conn,
-            type="task.transitioned",
-            actor="system",
-            data_class=task["data_class"],
-            task_id=task["id"],
-            payload={
-                "from": task["state"],
-                "to": "parked",
-                "stage": stage,
-                "reason": "restart: a step was left running with no live lease",
-                "park_reason": "reconcile",
-            },
-        )
-        recovered += len(step_ids)
+        if task["state"] == "queued" or not budget_left:
+            park_reason = "reconcile" if task["state"] == "queued" else "lease"
+            reason = (
+                "restart: a queued task held a running step with no live lease"
+                if park_reason == "reconcile"
+                else "restart: the step attempt budget is spent; the lease is not extended"
+            )
+            lifecycle.perform(
+                conn,
+                task["id"],
+                "T-17",
+                actor="system",
+                reason=reason,
+                park_reason=park_reason,
+            )
+            parked_tasks[task["id"]] = park_reason
+        else:
+            # No state change: the task keeps its state and resumes at the step boundary. The
+            # attempt row and this pass's event are the record (invariants 1 and 9).
+            resumed_tasks.append(task["id"])
+
+        recovered += len(expired)
         recovered_tasks.append(task["id"])
 
     detail = {
@@ -161,6 +209,10 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
         "steps_recovered": recovered,
         "task_ids": [task["id"] for task in tasks],
         "recovered_task_ids": recovered_tasks,
+        "resumed_task_ids": resumed_tasks,
+        "parked_tasks": parked_tasks,
+        "recovered_steps": detail_steps,
+        "effects_checked": 0,
         "at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     artifact = register_artifact(
@@ -180,11 +232,17 @@ def reconcile_open_tasks(conn: psycopg.Connection) -> ReconcileInfo:
             "effects_checked": 0,
             "tasks_checked": len(tasks),
             "recovered_steps": recovered,
+            "resumed_tasks": len(resumed_tasks),
+            "parked_tasks": len(parked_tasks),
             "detail_ref": artifact.id,
         },
     )
     return ReconcileInfo(
-        tasks_checked=len(tasks), steps_recovered=recovered, detail_ref=artifact.id
+        tasks_checked=len(tasks),
+        steps_recovered=recovered,
+        detail_ref=artifact.id,
+        tasks_resumed=len(resumed_tasks),
+        tasks_parked=len(parked_tasks),
     )
 
 
@@ -198,6 +256,9 @@ def boot(
     """Run the whole start contract and commit its record. Raises `Refusal` on any failure."""
     postgres = check_postgres(conn)
     loaded = config_module.load(config_dir, repo_root=repo_root)
+    # interfaces.md §9.1: the self-test runs at startup and a failure blocks work exactly as a
+    # broken config does. It needs nothing but the loaded table, so it runs before any write.
+    selftest = policy.run_selftest(loaded)
     schema, _migrations = check_schema(conn, migrations_dir)
     chain_before = eventlog.verify_tail(conn)
 
@@ -211,6 +272,8 @@ def boot(
             "schema_version": schema.version,
             "platform_version": __version__,
             "files": {item.path: item.sha256 for item in loaded.files},
+            "policy_selftest": "ok",
+            "policy_selftest_checks": len(selftest.checks),
         },
     )
     reconciled = reconcile_open_tasks(conn)
@@ -228,11 +291,14 @@ def boot(
         chain_verified=chain_before.verified,
         chain=chain_after,
         reconcile=reconciled,
+        selftest_ok=selftest.ok,
+        selftest_checks=len(selftest.checks),
+        selftest_detail=tuple(f"{check.name}: {check.detail}" for check in selftest.checks),
     )
 
 
 def announce(report: BootReport) -> str:
-    """The versions a good start prints (E0.1's observable)."""
+    """The versions a good start prints (E0.1's observable, and E0.4's self-test line)."""
     chain_tip = (
         f"tip seq {report.chain.tip_seq}, {report.chain_verified} link(s) verified before start"
         if report.chain.tip_seq is not None
@@ -242,6 +308,10 @@ def announce(report: BootReport) -> str:
     reconcile = f"{report.reconcile.tasks_checked} open task(s)"
     if report.reconcile.steps_recovered:
         reconcile += f", {report.reconcile.steps_recovered} orphaned step(s) recovered"
+    if report.reconcile.tasks_resumed:
+        reconcile += f", {report.reconcile.tasks_resumed} resumed"
+    if report.reconcile.tasks_parked:
+        reconcile += f", {report.reconcile.tasks_parked} parked"
     return "\n".join(
         [
             f"platform     autonomus {report.platform_version} (python {report.python_version})",
@@ -249,6 +319,8 @@ def announce(report: BootReport) -> str:
             f"({report.postgres.user}@{report.postgres.database}, port 5433)",
             f"config       policy_version {report.policy_version} "
             f"(files_hash {report.files_hash[:16]}..., {config_files})",
+            f"policy       selftest {'ok' if report.selftest_ok else 'FAILED'} "
+            f"({report.selftest_checks} checks; deny is the only fail-closed answer)",
             f"schema       version {report.schema.version} "
             f"({report.schema.applied} of {report.schema.expected} migration(s) applied)",
             f"chain        {chain_tip}",

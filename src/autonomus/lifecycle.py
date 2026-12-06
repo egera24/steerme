@@ -70,6 +70,13 @@ TRANSITIONS: dict[str, Transition] = {
         "human triage or clarification answered",
         "the missing field is now present; policy allows (policy is E0.4)",
     ),
+    "T-06": Transition(
+        "T-06",
+        ("queued",),
+        "working",
+        "worker claims the task",
+        "WIP cap not exceeded; budget remaining; config valid; policy allows A2/A3; no open approval",
+    ),
     "T-17": Transition(
         "T-17",
         tuple(state for state in NON_TERMINAL_STATES if state != "parked"),
@@ -245,6 +252,16 @@ def perform(
             raise Refusal(
                 CONFLICT,
                 "T-05's guard is not met: the missing field is not recorded as present",
+            )
+    if transition_id == "T-06":
+        open_approval = conn.execute(
+            "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if open_approval is not None:
+            raise Refusal(
+                CONFLICT,
+                f"T-06's guard is not met: approval {open_approval['id']} is open for task {task_id}",
             )
     if transition_id == "T-18" and not _no_effect_in_flight(conn, task_id):
         raise Refusal(
