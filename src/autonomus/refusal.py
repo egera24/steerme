@@ -64,6 +64,11 @@ POLICY_DENIED = "policy_denied"
 APPROVAL_UNAVAILABLE = "approval_unavailable"
 AMBIGUOUS_EFFECT = "ambiguous_effect"
 
+# --- policy and the acceptance record (E0.4) ---------------------------------
+#: The policy self-test failed at start: work is blocked, exactly as a broken config blocks it
+#: (interfaces.md §9.1, AC-E0-12).
+POLICY_SELFTEST_FAILED = "POLICY_SELFTEST_FAILED"
+
 # --- process lifecycle (E0.1) ----------------------------------------------
 PLATFORM_ALREADY_RUNNING = "PLATFORM_ALREADY_RUNNING"
 PLATFORM_ROOT_NOT_FOUND = "PLATFORM_ROOT_NOT_FOUND"

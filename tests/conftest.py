@@ -12,6 +12,7 @@ real migrations, ``app_conn`` connects as the runtime role.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import time
@@ -23,7 +24,7 @@ import pytest
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from autonomus import migrate
+from autonomus import migrate, paths
 from autonomus.paths import repo_root
 
 TEST_OWNER_DSN = os.environ.get(
@@ -32,6 +33,9 @@ TEST_OWNER_DSN = os.environ.get(
 TEST_APP_DSN = os.environ.get(
     "AUTONOMUS_TEST_DSN", "postgresql://autonomus_app@127.0.0.1:5433/autonomus_test"
 )
+
+#: The tracked configuration of this repository: the tests load the matrix that ships.
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 
 
 def _connect(dsn: str, *, autocommit: bool = False) -> psycopg.Connection:
@@ -85,7 +89,7 @@ def migrations() -> tuple[migrate.Migration, ...]:
 @pytest.fixture()
 def migrated(owner_conn: psycopg.Connection, migrations: tuple[migrate.Migration, ...]):
     applied = migrate.apply(owner_conn, migrations)
-    assert [item.version for item in applied] == [1, 2, 3]
+    assert [item.version for item in applied] == [1, 2, 3, 4]
     owner_conn.commit()
     return owner_conn
 
@@ -104,6 +108,15 @@ def app_conn_unmigrated(owner_conn: psycopg.Connection) -> Iterator[psycopg.Conn
     with _connect(TEST_APP_DSN) as conn:
         conn.execute("SET TIME ZONE 'UTC'")
         yield conn
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_home(tmp_path: Path, monkeypatch) -> Path:
+    """Every test gets its own ``%USERPROFILE%\\aut``: no test writes to the owner's runtime home."""
+    home = tmp_path / "aut-home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AUTONOMUS_HOME", str(home))
+    return home
 
 
 @pytest.fixture()
@@ -129,6 +142,8 @@ def seed_task(
     task_id: str = "T-000123",
     state: str = "queued",
     park_reason: str | None = None,
+    risk_tier: str = "RSK1",
+    task_class: str = "TC-03",
 ) -> None:
     """A task row and its request/acceptance artifacts, for reconcile and lifecycle tests.
 
@@ -137,6 +152,9 @@ def seed_task(
     """
     if state == "parked":
         park_reason = park_reason or "approval"
+    reference = f"F-{task_id.removeprefix('T-')}"
+    request_ref = f"{reference}-{conn.execute('SELECT nextval(%s) AS v', ('artifact_seq',)).fetchone()['v']:03d}"
+    acceptance_ref = f"{reference}-{conn.execute('SELECT nextval(%s) AS v', ('artifact_seq',)).fetchone()['v']:03d}"
     conn.execute(
         """
         INSERT INTO task (
@@ -146,7 +164,8 @@ def seed_task(
             state, park_reason, outcome, closed_at, policy_version, workflow_version, owner_id
         ) VALUES (
             %(id)s, %(key)s, 'single', 'autonomus-system', 'autonomus-system', repeat('a', 40),
-            'F-000123-001', 'F-000123-002', 'TC-03', 'auto', 'READY', 'S', 'RSK1',
+            %(request_ref)s, %(acceptance_ref)s, %(task_class)s, 'auto', 'READY', 'S',
+            %(risk_tier)s,
             'fixture task', 'internal', 'local_only', 1.0000, 600, 10, 'park at 80%%, cancel at 100%%',
             %(state)s, %(park_reason)s, %(outcome)s, %(closed_at)s, '0123456789abcdef',
             'wf-e0.1', 'owner'
@@ -159,19 +178,33 @@ def seed_task(
             "park_reason": park_reason,
             "outcome": "cancelled" if state == "closed" else None,
             "closed_at": None,
+            "risk_tier": risk_tier,
+            "task_class": task_class,
+            "request_ref": request_ref,
+            "acceptance_ref": acceptance_ref,
         },
     )
-    for artifact_id, content_char in (("F-000123-001", "a"), ("F-000123-002", "b")):
+    for artifact_id, content in ((request_ref, b"request fixture\n"), (acceptance_ref, b"acceptance fixture\n")):
+        uri = f"artifacts/aa/{artifact_id}"
+        path = paths.aut_home() / uri
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
         conn.execute(
             """
             INSERT INTO artifact (
                 id, task_id, scope, kind, data_class, uri, sha256, bytes, media_type,
                 retention_class
             ) VALUES (
-                %s, %s, 'task', 'request', 'internal', %s, repeat(%s, 64), 1, 'text/plain', 'task'
+                %s, %s, 'task', 'request', 'internal', %s, %s, %s, 'text/plain', 'task'
             )
             """,
-            (artifact_id, task_id, f"artifacts/aa/{artifact_id}", content_char),
+            (
+                artifact_id,
+                task_id,
+                uri,
+                hashlib.sha256(content).hexdigest(),
+                len(content),
+            ),
         )
 
 
@@ -202,13 +235,22 @@ def make_config_repo(
     *,
     tracked: bool = True,
     extra: dict[str, str] | None = None,
+    autonomy_text: str | None = None,
     git: bool = True,
 ) -> Path:
-    """A throwaway git repository holding a config/ directory (the loader checks tracking)."""
+    """A throwaway git repository holding a config/ directory (the loader checks tracking).
+
+    ``autonomy.yaml`` is required from E0.4 on (the matrix as data). Unless a test supplies its own
+    text, the repository's real file is written, so the tests exercise the matrix that ships.
+    """
     repo = root / "repo"
     config_dir = repo / "config"
     config_dir.mkdir(parents=True)
     (config_dir / "policy.yaml").write_text(policy_text, encoding="utf-8")
+    matrix = autonomy_text if autonomy_text is not None else CONFIG_DIR / "autonomy.yaml"
+    if isinstance(matrix, Path):
+        matrix = matrix.read_text(encoding="utf-8")
+    (config_dir / "autonomy.yaml").write_text(matrix, encoding="utf-8")
     for name, text in (extra or {}).items():
         (config_dir / name).write_text(text, encoding="utf-8")
     if git:

@@ -1,0 +1,47 @@
+# Autonomy configuration — E0.4.
+#
+# Every file under config/ is git-tracked, validated by a strict schema, and hashed into
+# `policy_version` (design/data-model.md §5; D-048). A missing or unknown key at any depth refuses
+# startup by name, so a typo cannot silently widen a grant.
+#
+# SOURCE OF EVERY VALUE BELOW: `design/autonomy-gate-matrix.md` §5 (the matrix: cell = the maximum
+# autonomy level permitted in v1) and §5.2 (the launch setting per task tier). Nothing here is
+# invented, tightened or relaxed by this file; the vocabulary is the loader's:
+#   L0 … L4     a granted level (matrix §3)
+#   none        "—": the action cannot produce that effect
+#   forbidden   "✖": prohibited, no level, no exception
+#   out_of_scope  A7 (deploy) is out of scope in v1
+#
+# `approval_tier` is data-model.md §3.6: the presentation tier is derived from the risk tier, never
+# chosen by a caller.
+schema_version: 1
+
+# design/autonomy-gate-matrix.md §5 — the ceilings, action × effect tier.
+ceilings:
+  A1:  {RSK0: L4, RSK1: L3, RSK2: L2, RSK3: L1, RSK4: L0}   # intake / classify
+  A2:  {RSK0: L4, RSK1: L3, RSK2: L2, RSK3: L1, RSK4: L0}   # plan
+  A3:  {RSK0: none, RSK1: L3, RSK2: none, RSK3: none, RSK4: none}   # implement (no RSK2+ effect)
+  A4:  {RSK0: L4, RSK1: L3, RSK2: none, RSK3: none, RSK4: none}     # verify
+  A5:  {RSK0: L4, RSK1: L3, RSK2: L2, RSK3: L1, RSK4: L0}   # review / adjudicate
+  A6a: {RSK0: none, RSK1: none, RSK2: L2, RSK3: L1, RSK4: forbidden}  # deliver (push / PR)
+  A6b: {RSK0: none, RSK1: none, RSK2: none, RSK3: L0, RSK4: forbidden}  # merge: L0 decision + executor
+  A7:  {RSK0: none, RSK1: none, RSK2: none, RSK3: out_of_scope, RSK4: forbidden}  # deploy
+  A8:  {RSK0: none, RSK1: L3, RSK2: L1, RSK3: L0, RSK4: forbidden}  # memory draft / promotion
+  A9:  {RSK0: none, RSK1: none, RSK2: none, RSK3: L1, RSK4: L0}      # policy change
+
+# design/autonomy-gate-matrix.md §5.2 — the launch setting (what the system configures on day one;
+# stricter than the ceilings where D-017/D-023 require it). One A6 column: deliver and merge.
+launch:
+  RSK0: {A1: L4, A2: L4, A3: none, A4: L4, A5: L4, A6: none, A8: L3}
+  RSK1: {A1: L3, A2: L3, A3: L3, A4: L3, A5: L2, A6: L2, A8: L3}
+  RSK2: {A1: L2, A2: L2, A3: L3, A4: L3, A5: L2, A6: L2, A8: L1}
+  RSK3: {A1: L1, A2: L1, A3: L3, A4: L3, A5: L1, A6: L0, A8: L1}
+  RSK4: {A1: L0, A2: L0, A3: none, A4: none, A5: L0, A6: forbidden, A8: L0}
+
+# design/data-model.md §3.6 — the presentation tier of an approval row.
+approval_tier:
+  RSK0: batch
+  RSK1: batch
+  RSK2: packet
+  RSK3: packet
+  RSK4: out_of_band

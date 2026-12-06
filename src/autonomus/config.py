@@ -16,6 +16,13 @@ What this module guarantees:
 E0.1 knows one file, ``policy.yaml``, with the keys the startup contract needs. Later milestones
 extend `FILE_SCHEMAS`; adding a file or a key is an ordinary code change, and an unlisted file or
 key stays a refusal.
+
+E0.4 adds ``autonomy.yaml`` — the autonomy matrix §5 ceilings and §5.2 launch setting as **data**,
+plus the risk-tier → approval-tier mapping of ``data-model.md`` §3.6. The table values live in the
+file, never in this module: the schema below states only the **shape** and the allowed vocabulary
+("L0"…"L4", "none", "forbidden", "out_of_scope"), so a cell cannot be invented in code and every
+cell must be present. A mapping field is a recursive `Field` (``kind="mapping"``), so an unknown or
+missing key at any depth is still a named refusal.
 """
 
 from __future__ import annotations
@@ -49,17 +56,61 @@ YAML_SUFFIXES = frozenset({".yaml", ".yml"})
 class Field:
     """One allowed key: its kind and, for integers, its permitted range."""
 
-    kind: str  # "int" | "str" | "bool"
+    kind: str  # "int" | "str" | "bool" | "mapping"
     required: bool = True
     minimum: int | None = None
     maximum: int | None = None
     allowed: tuple[int, ...] | None = None
+    allowed_str: tuple[str, ...] | None = None
+    fields: dict[str, "Field"] | None = None
+
+
+#: The autonomy vocabulary (autonomy-gate-matrix.md §3 and §5): the five levels, and the three
+#: non-grant cell values — "none" (the action cannot produce that effect), "forbidden" (✖), and
+#: "out_of_scope" (A7 in v1). The matrix's cells themselves are data in autonomy.yaml.
+AUTONOMY_LEVELS: tuple[str, ...] = ("L0", "L1", "L2", "L3", "L4")
+AUTONOMY_CELLS: tuple[str, ...] = AUTONOMY_LEVELS + ("none", "forbidden", "out_of_scope")
+
+ACTION_IDS: tuple[str, ...] = ("A1", "A2", "A3", "A4", "A5", "A6a", "A6b", "A7", "A8", "A9")
+#: §5.2's per-task-tier wiring names one A6 column (deliver + merge), not the A6a/A6b split.
+LAUNCH_ACTION_IDS: tuple[str, ...] = ("A1", "A2", "A3", "A4", "A5", "A6", "A8")
+RISK_TIERS: tuple[str, ...] = ("RSK0", "RSK1", "RSK2", "RSK3", "RSK4")
+APPROVAL_TIERS: tuple[str, ...] = ("batch", "packet", "out_of_band")
+
+
+def _mapping(fields: dict[str, Field]) -> Field:
+    return Field("mapping", fields=fields)
+
+
+def _cells(actions: tuple[str, ...], allowed: tuple[str, ...]) -> dict[str, Field]:
+    return {
+        action: _mapping({tier: Field("str", allowed_str=allowed) for tier in RISK_TIERS})
+        for action in actions
+    }
 
 
 FILE_SCHEMAS: dict[str, dict[str, Field]] = {
     "policy.yaml": {
         "schema_version": Field("int", allowed=(1,)),
         "max_concurrent_tasks": Field("int", minimum=1, maximum=3),
+    },
+    "autonomy.yaml": {
+        "schema_version": Field("int", allowed=(1,)),
+        # autonomy-gate-matrix.md §5, cell = the maximum autonomy level permitted in v1.
+        "ceilings": _mapping(_cells(ACTION_IDS, AUTONOMY_CELLS)),
+        # autonomy-gate-matrix.md §5.2, the launch setting per task tier.
+        "launch": _mapping(
+            {
+                tier: _mapping(
+                    {action: Field("str", allowed_str=AUTONOMY_CELLS) for action in LAUNCH_ACTION_IDS}
+                )
+                for tier in RISK_TIERS
+            }
+        ),
+        # data-model.md §3.6: the presentation tier is derived from the risk tier.
+        "approval_tier": _mapping(
+            {tier: Field("str", allowed_str=APPROVAL_TIERS) for tier in RISK_TIERS}
+        ),
     },
 }
 
@@ -141,61 +192,76 @@ def _parse_yaml(path: Path, relative: str) -> Any:
         loader.dispose()
 
 
-def _validate(relative: str, data: Any) -> dict[str, Any]:
-    schema = FILE_SCHEMAS[relative]
+def _validate(relative: str, data: Any, *, schema: dict[str, Field] | None = None, path: str = "") -> Any:
+    """Validate one mapping (recursively for ``mapping`` fields); return the data unchanged."""
+    schema = FILE_SCHEMAS[relative] if schema is None else schema
+    where = f"{relative}: {path}." if path else f"{relative}: "
     if not isinstance(data, dict):
         raise Refusal(
             CONFIG_SCHEMA_INVALID,
-            f"{relative}: the document must be a mapping of keys to values, got {type(data).__name__}",
+            f"{where}the document must be a mapping of keys to values, got {type(data).__name__}",
         )
     unknown = sorted(set(data) - set(schema))
     if unknown:
         raise Refusal(
             CONFIG_KEY_UNKNOWN,
-            f"{relative}: unknown key '{unknown[0]}'",
+            f"{where}unknown key '{unknown[0]}'",
             detail=f"allowed keys: {', '.join(sorted(schema))}",
         )
     for name, field in schema.items():
         if name not in data:
             if field.required:
-                raise Refusal(CONFIG_KEY_MISSING, f"{relative}: missing required key '{name}'")
+                raise Refusal(CONFIG_KEY_MISSING, f"{where}missing required key '{name}'")
             continue
         value = data[name]
-        if field.kind == "int":
+        if field.kind == "mapping":
+            assert field.fields is not None
+            _validate(
+                relative,
+                value,
+                schema=field.fields,
+                path=f"{path}.{name}" if path else name,
+            )
+        elif field.kind == "int":
             if type(value) is not int:
                 raise Refusal(
                     CONFIG_VALUE_INVALID,
-                    f"{relative}: key '{name}' must be an integer, got {type(value).__name__}",
+                    f"{where}key '{name}' must be an integer, got {type(value).__name__}",
                 )
             if field.allowed is not None and value not in field.allowed:
                 raise Refusal(
                     CONFIG_VALUE_INVALID,
-                    f"{relative}: key '{name}' must be one of {field.allowed}, got {value}",
+                    f"{where}key '{name}' must be one of {field.allowed}, got {value}",
                 )
             if field.minimum is not None and value < field.minimum:
                 raise Refusal(
                     CONFIG_VALUE_INVALID,
-                    f"{relative}: key '{name}' must be >= {field.minimum}, got {value}",
+                    f"{where}key '{name}' must be >= {field.minimum}, got {value}",
                 )
             if field.maximum is not None and value > field.maximum:
                 raise Refusal(
                     CONFIG_VALUE_INVALID,
-                    f"{relative}: key '{name}' must be <= {field.maximum}, got {value}",
+                    f"{where}key '{name}' must be <= {field.maximum}, got {value}",
                 )
         elif field.kind == "str":
             if not isinstance(value, str):
                 raise Refusal(
                     CONFIG_VALUE_INVALID,
-                    f"{relative}: key '{name}' must be a string, got {type(value).__name__}",
+                    f"{where}key '{name}' must be a string, got {type(value).__name__}",
+                )
+            if field.allowed_str is not None and value not in field.allowed_str:
+                raise Refusal(
+                    CONFIG_VALUE_INVALID,
+                    f"{where}key '{name}' must be one of {list(field.allowed_str)}, got {value!r}",
                 )
         elif field.kind == "bool":
             if not isinstance(value, bool):
                 raise Refusal(
                     CONFIG_VALUE_INVALID,
-                    f"{relative}: key '{name}' must be a boolean, got {type(value).__name__}",
+                    f"{where}key '{name}' must be a boolean, got {type(value).__name__}",
                 )
         else:  # pragma: no cover - a schema declaration bug, not a config bug
-            raise Refusal(CONFIG_SCHEMA_INVALID, f"{relative}: key '{name}' has an unknown kind")
+            raise Refusal(CONFIG_SCHEMA_INVALID, f"{where}key '{name}' has an unknown kind")
     return data
 
 
