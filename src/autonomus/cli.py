@@ -24,13 +24,14 @@ from pathlib import Path
 
 import psycopg
 
-from . import audit, config as config_module, db, paths, startup, tasks
+from . import approvals, audit, config as config_module, db, drill, paths, policy, startup, tasks
 from . import migrate as migrations_module
 from .intake import evaluate, parse_request
 from .refusal import (
     DATABASE_ERROR,
     EXIT_REFUSED,
     PLATFORM_ALREADY_RUNNING,
+    POLICY_DENIED,
     STOP_TIMEOUT,
     Refusal,
 )
@@ -334,6 +335,26 @@ def cmd_task_cancel(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def cmd_task_retier(args: argparse.Namespace) -> int:
+    conn = db.connect(db.app_dsn())
+    try:
+        result = tasks.retier(
+            conn,
+            args.task_id,
+            tier=args.tier,
+            trigger=args.trigger,
+            actor=args.actor,
+            evidence_ref=args.evidence_ref,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"task          {result.task_id}  {result.from_tier} -> {result.to_tier}")
+    print(f"trigger       {result.trigger}")
+    print(f"event         seq {result.event_seq} (task.retiered)")
+    return 0
+
+
 def cmd_audit_export(args: argparse.Namespace) -> int:
     conn = db.connect(db.app_dsn())
     try:
@@ -363,6 +384,279 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
         return 0
     finally:
         conn.close()
+
+
+def _policy_table(config_dir: Path, root: Path) -> policy.PolicyTable:
+    return policy.PolicyTable.from_config(config_module.load(config_dir, repo_root=root))
+
+
+def cmd_policy_check(args: argparse.Namespace) -> int:
+    """One decision. A deny is recorded as a ``policy.decided`` event and returned as a refusal."""
+    root, config_dir, _migrations = _resolve_paths(args)
+    table = _policy_table(config_dir, root)
+    request = policy.PolicyRequest(
+        action=args.action,
+        effect_tier=args.effect_tier,
+        actor=args.actor,
+        role=args.role,
+        task_id=args.task,
+        data_class=args.data_class,
+        gate=args.gate,
+        first_run=args.first_run,
+        self_change=args.self_change,
+        approval_present=args.approval_present,
+    )
+    conn = db.connect(db.app_dsn())
+    try:
+        try:
+            decision = policy.decide(conn, request, table)
+        except policy.PolicyDenied as denied:
+            conn.commit()  # a deny is an event and a refusal: the record must persist
+            if args.json:
+                print(_json(denied.decision.as_payload()))
+            print(denied.render(), file=sys.stderr)
+            return EXIT_REFUSED
+        except Refusal:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+    finally:
+        conn.close()
+    if args.json:
+        print(_json(decision.as_payload()))
+    else:
+        print(f"policy        {decision.grant_cell}")
+        print(f"outcome       {decision.outcome}" + (f" [{decision.code}]" if decision.code else ""))
+        print(f"rule          {decision.rule}")
+        print(f"reason        {decision.reason}")
+        print(f"version       {decision.policy_version}")
+        if decision.outcome != "allow":
+            print("log           policy.decided appended")
+    return 0
+
+
+def cmd_policy_selftest(args: argparse.Namespace) -> int:
+    root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=root)
+    table = policy.PolicyTable.from_config(loaded)
+    if args.break_it:
+        # Prove the refusal path: an engine that cannot decide must fail closed, and the self-test
+        # must catch a broken table. Nothing is written; this is the AC-E0-12 negative case.
+        broken = policy.PolicyTable(
+            policy_version=table.policy_version, ceilings={}, launch={}, approval_tiers={}
+        )
+        result = policy.selftest(broken)
+    else:
+        result = policy.selftest(table)
+    print(result.render())
+    if not result.ok:
+        raise Refusal(
+            "POLICY_SELFTEST_FAILED",
+            f"the policy self-test failed ({len(result.failures)} of {len(result.checks)} checks)",
+        )
+    return 0
+
+
+def cmd_approval_request(args: argparse.Namespace) -> int:
+    root, config_dir, _migrations = _resolve_paths(args)
+    table = _policy_table(config_dir, root)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = approvals.request(
+            conn, args.task_id, args.gate, table=table, requested_by=args.requested_by
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"approval      {result.approval_id}  task {result.task_id}  gate {result.gate}  tier {result.tier}")
+    print(f"packet        {result.packet_ref}")
+    print(f"evidence_hash {result.evidence_hash}")
+    print(f"policy        {result.policy_version}")
+    print(f"event         seq {result.event_seq} (approval.requested)")
+    return 0
+
+
+def cmd_approval_decide(args: argparse.Namespace) -> int:
+    root, config_dir, _migrations = _resolve_paths(args)
+    current = _policy_table(config_dir, root).policy_version
+    conn = db.connect(db.app_dsn())
+    try:
+        result = approvals.decide(
+            conn,
+            args.approval_id,
+            actor=args.actor,
+            decision=args.decision,
+            reason=args.reason,
+            shown_evidence_hash=args.shown_evidence_hash,
+            shown_policy_version=args.shown_policy_version,
+            spent_minutes=args.spent_minutes,
+            surface=args.surface,
+            current_policy_version=current,
+            override_of=args.override_of,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"approval      {result.approval_id}  {result.decision} by {result.decided_by}")
+    print(f"reason        {result.reason}")
+    print(f"spent         {result.spent_minutes} min  surface {result.surface}")
+    print(f"event         seq {result.event_seq} (approval.decided)")
+    return 0
+
+
+def cmd_approval_list(args: argparse.Namespace) -> int:
+    conn = db.connect(db.app_dsn())
+    try:
+        rows = approvals.list_approvals(conn, task_id=args.task_id, state=args.state)
+    finally:
+        conn.close()
+    if not rows:
+        print("status       no approval matches")
+        return 0
+    for row in rows:
+        print(
+            f"{row['id']}  {row['task_id']}  {row['gate']:<14} {row['tier']:<11} "
+            f"{row['decision'] or 'open':<14} {row['evidence_hash'][:12]}…  "
+            f"{row['policy_version']}"
+            + (f"  invalidated:{row['invalidated_by']}" if row["invalidated_by"] else "")
+        )
+    return 0
+
+
+def cmd_approval_check(args: argparse.Namespace) -> int:
+    root, config_dir, _migrations = _resolve_paths(args)
+    table = _policy_table(config_dir, root)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = approvals.check(conn, args.approval_id, table=table)
+        conn.commit()
+    finally:
+        conn.close()
+    if args.json:
+        print(
+            _json(
+                {
+                    "approval_id": result.approval_id,
+                    "valid": result.valid,
+                    "age_days": result.age_days,
+                    "decision": result.decision,
+                    "invalidated_by": result.invalidated_by,
+                    "evidence_current": result.evidence_current,
+                    "policy_current": result.policy_current,
+                    "reasons": list(result.reasons),
+                }
+            )
+        )
+    else:
+        print(result.render())
+    return 0 if result.valid else 1
+
+
+def cmd_approval_invalidate(args: argparse.Namespace) -> int:
+    conn = db.connect(db.app_dsn())
+    try:
+        result = approvals.invalidate(
+            conn, args.approval_id, cause=args.cause, actor=args.actor, new_value=args.new_value
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"approval      {result.approval_id}  invalidated by {result.cause}")
+    print(f"{'replayed' if result.replayed else 'event'}      "
+          + (f"seq {result.event_seq} (approval.invalidated)" if result.event_seq else "no second event"))
+    return 0
+
+
+def cmd_approval_reviewer_unavailable(args: argparse.Namespace) -> int:
+    conn = db.connect(db.app_dsn())
+    try:
+        result = approvals.reviewer_unavailable(
+            conn,
+            args.task_id,
+            reviewer_mode=args.mode,
+            reason=args.reason,
+            actor=args.actor,
+            what_would_unblock=args.what_would_unblock,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    print(f"act           reviewer_unavailable recorded for {result.task_id} "
+          f"(mode {result.reviewer_mode})")
+    print(f"refusal       RQ-11  tier {result.tier}  class {result.task_class}  "
+          f"mode {result.reviewer_mode}")
+    print(f"unblock       {result.what_would_unblock}")
+    print(f"evidence      {result.evidence_ref}")
+    print(f"events        seq {result.refusal_event_seq} (intake.refused), "
+          f"seq {result.transition_event_seq} (task.transitioned)")
+    print(f"task          {result.task_state}" + (f" ({result.outcome})" if result.outcome else ""))
+    return 0
+
+
+def cmd_drill_worker(args: argparse.Namespace) -> int:
+    root, config_dir, migrations_dir = _resolve_paths(args)
+    conn = db.connect(db.app_dsn())
+    try:
+        outcome = drill.worker(
+            conn,
+            config_dir=config_dir,
+            repo_root=root,
+            migrations_dir=migrations_dir,
+            worker_id=args.worker_id,
+            lease_seconds=args.lease_seconds,
+            hold_seconds=args.hold_seconds,
+        )
+    finally:
+        conn.close()
+    return 0 if outcome in ("done", "idle") else 1
+
+
+def cmd_drill_resume(args: argparse.Namespace) -> int:
+    root, config_dir, migrations_dir = _resolve_paths(args)
+    conn = db.connect(db.app_dsn())
+    try:
+        outcome = drill.worker(
+            conn,
+            config_dir=config_dir,
+            repo_root=root,
+            migrations_dir=migrations_dir,
+            worker_id=args.worker_id,
+            lease_seconds=args.lease_seconds,
+            hold_seconds=args.hold_seconds,
+            resume=True,
+            task_id=args.task_id,
+        )
+    finally:
+        conn.close()
+    return 0 if outcome in ("done", "idle") else 1
+
+
+def cmd_drill_run(args: argparse.Namespace) -> int:
+    root, config_dir, migrations_dir = _resolve_paths(args)
+    task_key = args.task_key or (
+        "drill-exp-002-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    )
+    conn = db.connect(db.app_dsn())
+    try:
+        report = drill.run_drill(
+            conn,
+            config_dir=config_dir,
+            repo_root=root,
+            migrations_dir=migrations_dir,
+            task_key=task_key,
+            lease_seconds=args.lease_seconds,
+            hold_seconds=args.hold_seconds,
+            timeout=args.timeout,
+        )
+    finally:
+        conn.close()
+    print(report.render())
+    return 0
+
+
+def _json(payload: dict) -> str:
+    return json.dumps(payload, sort_keys=True, indent=2)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -424,6 +718,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cancel.set_defaults(handler=cmd_task_cancel)
 
+    retier = task_sub.add_parser("retier", help="raise a task's risk tier at a fail-up checkpoint")
+    retier.add_argument("task_id")
+    retier.add_argument("--tier", required=True, help="the raised tier (RSK0 ... RSK4)")
+    retier.add_argument("--trigger", required=True, help="the path/content fact that raised it")
+    retier.add_argument("--evidence-ref", default=None)
+    retier.add_argument("--actor", default="system")
+    retier.set_defaults(handler=cmd_task_retier)
+
     audit_parser = subparsers.add_parser("audit", help="the audit export")
     audit_sub = audit_parser.add_subparsers(dest="audit_command", required=True)
     export = audit_sub.add_parser("export", help="write and re-verify one task's packet")
@@ -432,6 +734,97 @@ def _build_parser() -> argparse.ArgumentParser:
     verify = audit_sub.add_parser("verify", help="re-verify an audit_export artifact on read")
     verify.add_argument("artifact_id")
     verify.set_defaults(handler=cmd_audit_verify)
+
+    policy_parser = subparsers.add_parser("policy", help="one fail-closed decision point (I-8)")
+    policy_sub = policy_parser.add_subparsers(dest="policy_command", required=True)
+    check = policy_sub.add_parser("check", help="decide one action at one effect tier")
+    _add_platform_args(check)
+    check.add_argument("--action", required=True, help="A1 ... A9 (A6a/A6b for delivery)")
+    check.add_argument("--effect-tier", required=True, help="RSK0 ... RSK4")
+    check.add_argument("--actor", default="agent:developer", help="agent:<role>, human:<id>, system, operator")
+    check.add_argument("--role", default=None)
+    check.add_argument("--task", default=None, help="task id, recorded on the event")
+    check.add_argument("--data-class", default=None, help="the event's data class")
+    check.add_argument("--gate", default=None, help="a gate name, e.g. change or first_run")
+    check.add_argument("--first-run", action="store_true", help="the first_run gate is being asked")
+    check.add_argument("--self-change", action="store_true", help="a policy/CI/AGENTS.md/matrix change")
+    check.add_argument("--approval-present", action="store_true", help="a valid approval is recorded")
+    check.add_argument("--json", action="store_true")
+    check.set_defaults(handler=cmd_policy_check)
+    selftest = policy_sub.add_parser("selftest", help="run the five startup checks")
+    _add_platform_args(selftest)
+    selftest.add_argument(
+        "--break-it", action="store_true", help="run the checks against a table with no cells (the negative case)"
+    )
+    selftest.set_defaults(handler=cmd_policy_selftest)
+
+    approval_parser = subparsers.add_parser("approval", help="the acceptance record (I-7)")
+    approval_sub = approval_parser.add_subparsers(dest="approval_command", required=True)
+    req = approval_sub.add_parser("request", help="open one gate request")
+    _add_platform_args(req)
+    req.add_argument("task_id")
+    req.add_argument("--gate", required=True, help="change, plan, merge, intake_triage, ...")
+    req.add_argument("--requested-by", default="system")
+    req.set_defaults(handler=cmd_approval_request)
+    dec = approval_sub.add_parser("decide", help="record a human decision (terminal)")
+    _add_platform_args(dec)
+    dec.add_argument("approval_id")
+    dec.add_argument("--decision", required=True, help="approve | reject | request_change | stop")
+    dec.add_argument("--reason", required=True, help="one line")
+    dec.add_argument("--shown-evidence-hash", required=True, help="the evidence the human saw")
+    dec.add_argument("--shown-policy-version", required=True)
+    dec.add_argument("--actor", default="human:owner")
+    dec.add_argument("--spent-minutes", type=int, default=None)
+    dec.add_argument("--surface", default="cli")
+    dec.add_argument("--override-of", default=None)
+    dec.set_defaults(handler=cmd_approval_decide)
+    lst = approval_sub.add_parser("list", help="list approvals")
+    lst.add_argument("--task", dest="task_id", default=None)
+    lst.add_argument("--state", default="all", help="all | open | decided")
+    lst.set_defaults(handler=cmd_approval_list)
+    chk = approval_sub.add_parser("check", help="is it valid now? (age is never a factor)")
+    _add_platform_args(chk)
+    chk.add_argument("approval_id")
+    chk.add_argument("--json", action="store_true")
+    chk.set_defaults(handler=cmd_approval_check)
+    inv = approval_sub.add_parser("invalidate", help="record that the evidence or policy moved")
+    inv.add_argument("approval_id")
+    inv.add_argument("--cause", required=True, help="diff_change | policy_change | evidence_change")
+    inv.add_argument("--new-value", default=None, help="the new hash/version, recorded on the event")
+    inv.add_argument("--actor", default="human:owner")
+    inv.set_defaults(handler=cmd_approval_invalidate)
+    rev = approval_sub.add_parser(
+        "reviewer-unavailable", help="the owner's act that turns a held code_review task into RQ-11"
+    )
+    rev.add_argument("task_id")
+    rev.add_argument("--mode", required=True, help="owner | agent | absent")
+    rev.add_argument("--reason", required=True)
+    rev.add_argument("--what-would-unblock", default=None)
+    rev.add_argument("--actor", default="human:owner")
+    rev.set_defaults(handler=cmd_approval_reviewer_unavailable)
+
+    drill_parser = subparsers.add_parser("drill", help="the E0.5 crash drill (no adapter, no model)")
+    drill_sub = drill_parser.add_subparsers(dest="drill_command", required=True)
+    worker = drill_sub.add_parser("worker", help="claim one queued task and run the local step")
+    _add_platform_args(worker)
+    worker.add_argument("--worker-id", default="drill-worker")
+    worker.add_argument("--lease-seconds", type=int, default=8)
+    worker.add_argument("--hold-seconds", type=float, default=0.0)
+    worker.set_defaults(handler=cmd_drill_worker)
+    resume = drill_sub.add_parser("resume", help="resume the task's failed step under a new attempt")
+    _add_platform_args(resume)
+    resume.add_argument("--task", dest="task_id", required=True)
+    resume.add_argument("--worker-id", default="drill-worker")
+    resume.add_argument("--lease-seconds", type=int, default=8)
+    resume.add_argument("--hold-seconds", type=float, default=0.0)
+    resume.set_defaults(handler=cmd_drill_resume)
+    run = drill_sub.add_parser("run", help="the whole recorded drill: kill -9, restart, reconcile, fence")
+    _add_platform_args(run)
+    run.add_argument("--task-key", default=None)
+    run.add_argument("--lease-seconds", type=int, default=8)
+    run.add_argument("--hold-seconds", type=float, default=8.0)
+    run.add_argument("--timeout", type=float, default=120.0)
+    run.set_defaults(handler=cmd_drill_run)
 
     return parser
 
