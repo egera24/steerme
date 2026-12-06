@@ -94,6 +94,32 @@ def test_a_deleted_head_is_a_gap(app_conn, owner_conn):
     assert "not seq 1" in refusal.message
 
 
+def test_a_rolled_back_append_leaves_no_gap(app_conn):
+    """A burned sequence value must not become a P0: the position comes from the chain itself."""
+    first = append(app_conn)
+    eventlog.append(app_conn, type="config.loaded", actor="system", payload={"n": 99})
+    app_conn.rollback()  # this event never existed
+    third = append(app_conn)
+
+    assert [first.seq, third.seq] == [1, 2]
+    assert third.prev_hash == first.hash
+    status = eventlog.verify_tail(app_conn)
+    assert (status.tip_seq, status.verified) == (2, 2)
+
+
+def test_the_schema_no_longer_supplies_a_position(app_conn):
+    """A writer that forgets seq fails loudly instead of allocating a non-contiguous number."""
+    import psycopg
+
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        app_conn.execute(
+            "INSERT INTO event (event_id, type, schema_version, actor, data_class, payload, hash) "
+            "VALUES (gen_random_uuid(), 'config.loaded', 1, 'system', 'internal', '{}'::jsonb, "
+            "repeat('a', 64))"
+        )
+    app_conn.rollback()
+
+
 def test_the_runtime_role_cannot_update_or_delete_the_log(app_conn):
     append(app_conn)
     with pytest.raises(psycopg.errors.InsufficientPrivilege):

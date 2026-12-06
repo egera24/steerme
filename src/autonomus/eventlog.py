@@ -9,10 +9,22 @@ One deliberate, documented reading: ``envelope_without_hash`` keeps ``prev_hash`
 canonical JSON, and the formula prefixes ``prev_hash`` as well. That is the literal text of
 ``events.md`` §2, and the only implementation, so the two cannot diverge.
 
+A second documented reading (2026-12-06, found by the E0.2 demo): the chain's ``seq`` is taken
+from the chain itself — ``tip + 1`` under the append lock — not from ``nextval('event_seq')``.
+A PostgreSQL sequence value is not transactional, so a rolled-back append (an artifact write that
+fails, a constraint violation, a killed process) would burn a number and leave a permanent numeric
+gap; the next start would then read that gap as ``CHAIN_SEQ_GAP`` and refuse, so ordinary failure
+would brick the platform. Allocating the position from the committed chain keeps ``seq``
+contiguous by construction, which is what "a gap is a P0" is meant to detect: a *deleted* row
+(its successor's ``prev_hash`` then also fails to link, and the numeric gap names it). The
+sequence remains in the 0001 schema, unused for ordering.
+
 ``verify_tail`` re-hashes the last ``limit`` links (default 100, ``data-model.md`` §9) and checks
 linkage and sequence continuity. Honest limit, stated in the E0.1 record: a chain with no external
-anchor cannot detect deletion of its *oldest* rows; the anchor is E7 (FR-GOV-04). A truncation
-inside the verified window, any edited field or payload, and a broken link are all detected.
+anchor cannot detect deletion of its *oldest* rows; the anchor is E7 (FR-GOV-04). Deleting the
+*newest* row leaves the remaining chain valid until the next append or an anchor — also E7. A
+truncation inside the verified window, any edited field or payload, and a broken link are all
+detected.
 """
 
 from __future__ import annotations
@@ -194,7 +206,9 @@ def append(
     )
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (APPEND_LOCK_KEY,))
     previous = tip(conn)
-    seq = conn.execute("SELECT nextval('event_seq') AS seq").fetchone()["seq"]
+    # The position comes from the committed chain, not from a sequence: sequence values survive a
+    # rollback and would leave a gap that the next start reads as a P0 (see the module docstring).
+    seq = previous[0] + 1 if previous else 1
     event = Event(
         seq=seq,
         event_id=str(uuid.uuid4()),

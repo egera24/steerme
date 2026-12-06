@@ -160,4 +160,4 @@ def test_migrate_status_reports_the_version(migrated, tmp_path):
     result = run_cli(["migrate", "--status"], cli_env(tmp_path))
     assert result.returncode == 0, result.stderr
     assert "applied: 0001" in result.stdout
-    assert "schema version    1 (this build ships 1)" in result.stdout
+    assert "schema version    3 (this build ships 3)" in result.stdout

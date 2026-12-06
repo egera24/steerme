@@ -35,10 +35,10 @@ def boot(conn, *, config_dir=None, repo_root_path=None):
 def test_a_good_start_reports_the_versions_it_loaded(app_conn):
     report = boot(app_conn)
 
-    assert report.platform_version == "0.1.0"
+    assert report.platform_version == "0.2.0"
     assert report.python_version.startswith("3.1")
     assert report.postgres.major == 16
-    assert report.schema.version == 1
+    assert report.schema.version == 3
     assert report.chain.tip_seq == 1
     assert report.policy_version == config.load(
         repo_root() / "config", repo_root=repo_root()
@@ -51,7 +51,7 @@ def test_a_good_start_reports_the_versions_it_loaded(app_conn):
     assert [row["type"] for row in rows] == ["config.loaded"]
     assert rows[0]["actor"] == "system"
     assert rows[0]["payload"]["policy_version"] == report.policy_version
-    assert rows[0]["payload"]["schema_version"] == 1
+    assert rows[0]["payload"]["schema_version"] == 3
     eventlog.verify_tail(app_conn)
 
 
