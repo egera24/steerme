@@ -106,6 +106,13 @@ class AttemptOutcome:
         }
 
 
+def _bounded(text: str, limit: int = 2_000_000) -> str:
+    """A raw stream is an artifact, and an artifact is bounded (``data-model.md`` §6: MBs, truncated)."""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n… truncated at {limit} characters of {len(text)}"
+
+
 def _capabilities(runtime: CodingRuntime) -> Capabilities:
     """The probe a launch is placed under (``interfaces.md`` §2.2: never from documentation)."""
     capabilities = runtime.probe()
@@ -257,7 +264,10 @@ def run_attempt(
         session = runtime.start(request)
         for event in runtime.stream(session):
             now = clock()
-            if event.kind == "turn_started":
+            if event.kind in ("turn_started", "turn_ended"):
+                # One model response is one turn. Claude Code's stream says `turn_ended` (an
+                # assistant message) and never `turn_started`, so counting only the latter left
+                # `budget.max_turns` dead — the first live attempt reported 0 turns.
                 turns += 1
                 last_turn_at = event.at
             if event.kind == "usage":
@@ -282,6 +292,13 @@ def run_attempt(
                 # AM-003 §2: an error ends the attempt as `failed`; there is no retry inside one.
                 stop_reason = FAILED
                 break
+            elif event.kind == "session_ended" and event.cost_usd is not None:
+                # The harness reports its cost **once**, in the result line. A stopped attempt never
+                # gets one, which is why a cut-off attempt stays `unmeasured` (AM-003 §4) — but a
+                # finished one must carry it, or the ledger would say `$0` about a paid run.
+                cost_total += float(event.cost_usd)
+                if event.cost_source:
+                    coverage = "list_cost"
             elif event.kind in ("tool_call", "tool_result", "thinking"):
                 sampled += 1
                 if sampled % AGENT_EVENT_SAMPLE_EVERY == 1 or event.kind == "tool_result":
@@ -317,7 +334,7 @@ def run_attempt(
             # --- the stops, in AM-003 §2's order of enforcement -----------------
             if event.kind == "session_ended":
                 break
-            if event.kind == "turn_started" and turns >= budget.max_turns:
+            if event.kind in ("turn_started", "turn_ended") and turns >= budget.max_turns:
                 stop_reason, stopped_by = STOPPED_AT_CAP, "turns"
             elif tokens_total >= budget.max_cumulative_tokens:
                 stop_reason, stopped_by = STOPPED_AT_CAP, "cumulative_tokens"
@@ -347,10 +364,32 @@ def run_attempt(
             if killed:
                 stop_reason = STOPPED_AT_CAP if stopped_by else stop_reason
     used = clock() - started
+    # A harness that exits non-zero without reporting an error has still failed: "finished" means
+    # the attempt ended *well*, and the first live attempt (exit 1, no stream, no error event)
+    # showed what happens when a reader trusts the absence of an event.
+    if stop_reason == FINISHED and exit_code not in (0, None):
+        stop_reason = FAILED
     if stop_reason in (STOPPED_AT_CAP,) and error_class is None:
         error_class = "timeout"
     elif stop_reason == FAILED and error_class is None:
         error_class = "unknown"
+    raw_stdout, raw_stderr = ("", "")
+    drain = getattr(runtime, "drain_raw", None)
+    if session is not None and callable(drain):
+        raw_stdout, raw_stderr = drain(session)
+    raw_ref = None
+    if raw_stdout or raw_stderr:
+        raw_text = _bounded(f"{raw_stdout}\n--- stderr ---\n{raw_stderr}".strip())
+        raw_artifact = artifacts.register(
+            conn,
+            raw_text.encode("utf-8"),
+            kind="raw_stream",
+            scope="task",
+            data_class=claim.data_class,
+            media_type="text/plain",
+            task_id=claim.task_id,
+        )
+        raw_ref = raw_artifact.id
 
     record = {
         "attempt": claim.attempt_id,
@@ -368,6 +407,12 @@ def run_attempt(
         ),
         "reason_stopped": stop_reason,
         "stopped_by": stopped_by,
+        "exit_code": exit_code,
+        "raw_stream_ref": raw_ref,
+        "stderr_tail": raw_stderr.strip().splitlines()[-3:] if raw_stderr.strip() else [],
+        "cost_usd": f"{cost_total:.4f}",
+        "cost_coverage": coverage,
+        "ledger_rows": ledger_rows,
         # canonical JSON has no floats (canonical.py): the wall clock is recorded as a string.
         "wall_cap_s": f"{budget.wall_s:.3f}",
         "wall_used_s": f"{used:.3f}",

@@ -121,8 +121,15 @@ def build_argv(
     settings_path: Path | None,
     session_id: str,
     executable: str = "claude",
+    prompt: str = "",
 ) -> list[str]:
-    """The launch line. No shell, no interpolation: an argv list, so a path cannot become a command."""
+    """The launch line. No shell, no interpolation: an argv list, so a path cannot become a command.
+
+    **The prompt goes before ``--add-dir``.** That flag takes multiple values, so a prompt placed
+    after it is read as another directory — the CLI exits 1 with "Input must be provided either
+    through stdin or as a prompt argument when using --print", which is exactly how the first live
+    attempt failed (10 s, no tokens, no diagnosis until the launch line was READ).
+    """
     if settings_path is None:
         raise Refusal(
             PROTOCOL,
@@ -158,9 +165,11 @@ def build_argv(
         # No `--max-turns`: Claude Code 2.1.328 has no such flag, so the **platform** stops at
         # `budget.max_turns` by counting the turn events (attempt.py). The budget is still the stop
         # (AM-003 §2: the platform owns the attempt boundary, not the harness's internals).
-        "--add-dir",
-        request.workspace_path_ref,
     ]
+    if prompt:
+        # Before `--add-dir`, which takes multiple values and would swallow it (see the docstring).
+        argv.append(prompt)
+    argv += ["--add-dir", request.workspace_path_ref]
     return argv
 
 
@@ -312,6 +321,11 @@ class _Live:
     lines: "queue.Queue[str | None]"
     reader: threading.Thread | None = None
     idle_timeout_s: float = 900.0
+    #: The stream exactly as the harness printed it, and its stderr. The design puts the raw
+    #: harness stream in an artifact (``events.md`` §3, ``data-model.md`` §6) and an unread stderr
+    #: is why the first live attempt failed with no diagnosis at all.
+    raw_lines: list[str] = field(default_factory=list)
+    stderr_lines: list[str] = field(default_factory=list)
 
 
 class ClaudeCodeRuntime:
@@ -338,6 +352,22 @@ class ClaudeCodeRuntime:
         self.idle_timeout_s = idle_timeout_s
         self.prompt = prompt
         self._sessions: dict[str, _Live] = {}
+        self._finished: dict[str, _Live] = {}
+
+    def drain_raw(self, ref: SessionRef) -> tuple[str, str]:
+        """The raw stdout and stderr the harness produced, after the session has closed.
+
+        The design puts a raw harness stream in an artifact (``events.md`` §3, ``data-model.md`` §6),
+        and the first live attempt proved the other half: **an unread stderr is an undiagnosable
+        failure**. Both are returned as text; the runner bounds and registers them.
+        """
+        live = self._sessions.get(ref.session_id) or self._finished.get(ref.session_id)
+        if live is None:
+            return ("", "")
+        for thread in (live.reader,):
+            if thread is not None:
+                thread.join(timeout=5)
+        return ("".join(live.raw_lines), "".join(live.stderr_lines))
 
     # -- probe -------------------------------------------------------------
     def probe(self) -> Capabilities:
@@ -388,11 +418,9 @@ class ClaudeCodeRuntime:
         session_id = str(uuid.uuid4())
         argv = build_argv(
             request=request, settings_path=self.settings_path, session_id=session_id,
-            executable=self.executable,
+            executable=self.executable, prompt=self.prompt,
         )
         argv = [argv[0], *self.prefix_argv, *argv[1:], *self.extra_argv]
-        if self.prompt:
-            argv.append(self.prompt)
         process = subprocess.Popen(
             argv,
             cwd=request.workspace_path_ref,
@@ -408,22 +436,24 @@ class ClaudeCodeRuntime:
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
         lines: "queue.Queue[str | None]" = queue.Queue()
+        live = _Live(process=process, session_id=session_id, lines=lines, idle_timeout_s=self.idle_timeout_s)
 
         def _pump() -> None:
             assert process.stdout is not None
             for line in process.stdout:
+                live.raw_lines.append(line)
                 lines.put(line)
             lines.put(None)
 
-        reader = threading.Thread(target=_pump, name=f"harness-{session_id}", daemon=True)
-        reader.start()
-        self._sessions[session_id] = _Live(
-            process=process,
-            session_id=session_id,
-            lines=lines,
-            reader=reader,
-            idle_timeout_s=self.idle_timeout_s,
-        )
+        def _pump_err() -> None:
+            assert process.stderr is not None
+            for line in process.stderr:
+                live.stderr_lines.append(line)
+
+        live.reader = threading.Thread(target=_pump, name=f"harness-{session_id}", daemon=True)
+        live.reader.start()
+        threading.Thread(target=_pump_err, name=f"harness-stderr-{session_id}", daemon=True).start()
+        self._sessions[session_id] = live
         return SessionRef(session_id=session_id, pid=process.pid, started_at=time.time())
 
     def send(self, ref: SessionRef, message: str) -> None:
@@ -478,8 +508,17 @@ class ClaudeCodeRuntime:
         live = self._sessions.pop(ref.session_id, None)
         if live is None:
             return CloseResult(exit_code=None, killed=False)
+        self._finished[ref.session_id] = live
         process = live.process
         killed = False
+        if mode == "graceful":
+            # **Wait for the harness to finish on its own first.** The stream ends when the process
+            # closes its stdout, not when it exits; terminating at that instant turns a successful
+            # session into exit 1 (the second live attempt was recorded as failed that way).
+            try:
+                process.wait(timeout=GRACEFUL_EXIT_S)
+            except subprocess.TimeoutExpired:
+                pass
         if process.poll() is None:
             if mode == "graceful":
                 process.terminate()

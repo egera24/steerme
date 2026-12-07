@@ -623,6 +623,25 @@ def _declared_commands(conn: psycopg.Connection, task: dict[str, Any]) -> list[s
     return declared
 
 
+def _command_token(command: str) -> str:
+    """The executable token of a declared command, honouring quotes.
+
+    A Windows path with spaces is quoted in a request (``"C:\\Python Projects\\Arrow\\.venv\\Scripts\\
+    python.exe" -m pytest``), and splitting on whitespace would cut it into ``"C:\\Python`` — a token
+    that then resolves to nothing and refuses a perfectly usable command as ``RQ-10``. ``shlex`` with
+    ``posix=False`` keeps the quotes and the spaces together; the quotes are stripped afterwards.
+    """
+    import shlex
+
+    try:
+        parts = shlex.split(command, posix=False)
+    except ValueError:  # pragma: no cover - an unbalanced quote is a malformed request
+        parts = command.split()
+    if not parts:
+        return ""
+    return parts[0].strip("\"'")
+
+
 def _resolve_tool(token: str, workspace: Path) -> str | None:
     """Resolve the first token of a declared command in the worktree or on ``PATH``."""
     candidate = token.strip("\"'")
@@ -665,7 +684,9 @@ def provenance(
     toolchain: list[str] = []
     missing: list[str] = []
     for command in declared:
-        token = command.split()[0]
+        token = _command_token(command)
+        if not token:
+            continue
         if _resolve_tool(token, workspace) is None:
             missing.append(token)
         else:

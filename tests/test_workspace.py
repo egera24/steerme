@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -288,6 +289,17 @@ def test_v0_refuses_a_missing_toolchain_rq_10(app_conn, platform):
     assert events(app_conn, "T-000105", "intake.refused")[0]["payload"]["code"] == (
         workspace.RQ_VERIFICATION_UNAVAILABLE
     )
+
+
+def test_a_quoted_interpreter_path_with_spaces_resolves(app_conn, platform, tmp_path):
+    """V0 must not refuse a usable command just because its path contains a space."""
+    loaded, base, _repo, _cfg = platform
+    seed(app_conn, "T-000101", base, command=f'"{sys.executable}" -m pytest -q')
+    result = workspace.prepare(app_conn, "T-000101", config=loaded)
+    app_conn.commit()
+
+    assert result.provenance.missing_toolchain == ()
+    assert result.provenance.toolchain == (sys.executable,)
 
 
 def test_v0_accepts_a_clean_tree_and_a_present_toolchain(app_conn, platform):

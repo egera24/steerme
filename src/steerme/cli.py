@@ -624,31 +624,61 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
             raise Refusal(CONFLICT, f"the workspace {ws.path} does not exist; prepare it first")
         if args.driver == "fake":
             adapter = _fake_runtime(args.fake, args.task_id)
+            instruction_ref = args.instruction_ref or "task request artifact"
+            prompt = ""
         else:
             if not args.settings:
                 raise Refusal(
                     PROTOCOL,
                     "a claude-code attempt needs --settings (EXP-001's Gate A); none was given",
                 )
-            adapter = claude_code.ClaudeCodeRuntime(settings_path=Path(args.settings))
+            if not args.instruction_file:
+                raise Refusal(
+                    PROTOCOL,
+                    "a claude-code attempt needs --instruction-file: the text the harness is given",
+                    detail="the instruction is recorded as an artifact and referenced by the attempt",
+                )
+            text = Path(args.instruction_file).read_text(encoding="utf-8")
+            instruction = artifacts.register(
+                conn,
+                text.encode("utf-8"),
+                kind="evidence",
+                scope="task",
+                data_class="internal",
+                media_type="text/plain",
+                task_id=args.task_id,
+            )
+            instruction_ref = instruction.id
+            prompt = text
+            adapter = claude_code.ClaudeCodeRuntime(
+                settings_path=Path(args.settings), prompt=prompt
+            )
         capabilities = adapter.probe()
-        claim = drill.claim_task(
-            conn,
-            worker_id=args.worker_id,
-            lease_seconds=args.lease_seconds,
-            table=policy.PolicyTable.from_config(loaded),
-            task_id=args.task_id,
-            harness=capabilities.harness,
-            harness_version=capabilities.version,
-            harness_sha256=capabilities.exe_sha256,
-            lane_id=args.lane_id,
-            model_alias=args.model_alias,
-            isolation_label="T0 worktree prepared by E1.1; isolation tiers are E4/E7",
-            workspace_ref=ws.workspace_ref,
-            stage="implement",
-            step_kind="model",
-            step_label=f"implement: one {capabilities.harness} attempt",
-        )
+        if args.resume:
+            # A retry is a **new attempt on the failed step**, under a new fence
+            # (state-machine.md §7.1 step 4: resume only at a step boundary whose output is
+            # content-addressed). The claim path is not re-entered: the task is already working.
+            claim = drill.resume_attempt(
+                conn, args.task_id, worker_id=args.worker_id, lease_seconds=args.lease_seconds
+            )
+        else:
+            claim = drill.claim_task(
+                conn,
+                worker_id=args.worker_id,
+                lease_seconds=args.lease_seconds,
+                table=policy.PolicyTable.from_config(loaded),
+                task_id=args.task_id,
+                harness=capabilities.harness,
+                harness_version=capabilities.version,
+                harness_sha256=capabilities.exe_sha256,
+                lane_id=args.lane_id,
+                model_alias=args.model_alias,
+                isolation_label="T0 worktree prepared by E1.1; isolation tiers are E4/E7",
+                workspace_ref=ws.workspace_ref,
+                stage="implement",
+                step_kind="model",
+                step_label=f"implement: one {capabilities.harness} attempt",
+            )
         if claim is None:
             print("status        no task to claim (it is not queued, or the WIP cap is reached)")
             return 1
@@ -657,7 +687,7 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
             workspace_path_ref=str(ws.path),
             branch=ws.branch,
             base_commit=ws.base_commit,
-            instruction_ref=args.instruction_ref or "task request artifact",
+            instruction_ref=instruction_ref,
             role=args.role,
             model_alias=args.model_alias,
             lane_id=args.lane_id,
@@ -1223,7 +1253,13 @@ def _build_parser() -> argparse.ArgumentParser:
     attempt_run.add_argument("--model-alias", default="claude-opus-5-5")
     attempt_run.add_argument("--lane-id", default="lane-claude")
     attempt_run.add_argument("--permission-mode", default="deny")
+    attempt_run.add_argument("--resume", action="store_true", help="retry the task's failed step as a new attempt")
     attempt_run.add_argument("--instruction-ref", default=None)
+    attempt_run.add_argument(
+        "--instruction-file",
+        default=None,
+        help="the instruction text given to the harness (claude-code); registered as an artifact",
+    )
     attempt_run.add_argument("--approach", default="")
     attempt_run.add_argument("--settings", default=None, help="the --settings file (claude-code only)")
     attempt_run.add_argument("--worker-id", default="worker-1")

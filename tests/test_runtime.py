@@ -528,6 +528,59 @@ def test_the_adapter_streams_a_scripted_harness_process(tmp_path):
     assert close.killed is False and close.orphans == ()
 
 
+def test_the_prompt_goes_before_add_dir(tmp_path):
+    """`--add-dir` takes multiple values: a prompt after it is swallowed (the first live failure)."""
+    argv = claude_code.build_argv(
+        request=start_request(),
+        settings_path=_settings(tmp_path),
+        session_id="8b1c2d3e-4f50-4a6b-8c9d-0e1f2a3b4c5d",
+        prompt="fix the classifier",
+    )
+    assert argv.index("fix the classifier") < argv.index("--add-dir")
+    assert argv[argv.index("--add-dir") + 1] == WORKSPACE
+    assert argv[-1] == WORKSPACE  # nothing after --add-dir can be read as a prompt
+
+
+def test_a_nonzero_exit_without_an_error_event_is_a_failure(app_conn, tmp_path):
+    """A harness that exits 1 silently has failed; 'finished' means it ended well."""
+    behaviour = runtime.FakeBehaviour(events=(), finishes=True, exit_code=1)
+
+    outcome = claim_and_run(app_conn, behaviour=behaviour, tmp_path=tmp_path)
+
+    assert outcome.stop_reason == attempt.FAILED
+    assert outcome.error_class == "unknown"
+    assert app_conn.execute(
+        "SELECT retryable FROM attempt WHERE id = %s", (outcome.attempt_id,)
+    ).fetchone()["retryable"] is False
+
+
+def test_the_raw_stream_and_stderr_are_recorded(tmp_path):
+    """An unread stderr is an undiagnosable failure (the first live attempt's lesson)."""
+    script = tmp_path / "harness.py"
+    script.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type': 'system'}), flush=True)\n"
+        "print('boom: no such model', file=sys.stderr, flush=True)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    adapter = claude_code.ClaudeCodeRuntime(
+        settings_path=_settings(tmp_path),
+        executable=sys.executable,
+        prefix_argv=(str(script),),
+        idle_timeout_s=10.0,
+    )
+    session = adapter.start(start_request(workspace_path_ref=str(tmp_path)))
+    events = list(adapter.stream(session))
+    close = adapter.close(session, "graceful")
+    raw_stdout, raw_stderr = adapter.drain_raw(session)
+
+    assert [event.kind for event in events] == ["session_started"]
+    assert close.exit_code == 2
+    assert '"type": "system"' in raw_stdout
+    assert "boom: no such model" in raw_stderr
+
+
 def test_the_probe_reads_the_version_and_hashes_the_binary(monkeypatch):
     fake = Path(sys.executable)
     monkeypatch.setattr(claude_code.shutil, "which", lambda name: str(fake))

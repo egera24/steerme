@@ -15,7 +15,7 @@ restart, reconcile, resume at a step boundary, and a stale fence that commits no
 mirror clone per repository (`config/projects.yaml`), a **pinned worktree per task** at its base commit, **V0**
 provenance (base present, tree clean, declared toolchain resolvable) refusing `RQ-07`/`RQ-10`, the **split
 `source.diff`/`test.diff`** as content-addressed artifacts, the platform's **commit** with a machine identity and
-`Task-Id`/`Run-Id`/`Risk-Tier` trailers, and a `release` that touches only `wt/<task>`. **E1.2** adds the adapter: the I-1 contract and its `fake` conformance harness, the Claude Code adapter (probe from the installed binary + EXP-001's provisional cells, `--settings`, `stream-json`), and **one attempt under its budget** — the wall clock, `max_turns` and the cumulative-token stop enforced by the platform, a console break then a **process-tree kill**, an `AttemptRecord` artifact, and one `lane.turn` ledger row per model response (**no live attempt yet**: it waits for the 2026-12-09 sign-in renewal). **E1 continues (E1.3–E1.6);
+`Task-Id`/`Run-Id`/`Risk-Tier` trailers, and a `release` that touches only `wt/<task>`. **E1.2** adds the adapter: the I-1 contract and its `fake` conformance harness, the Claude Code adapter (probe from the installed binary + EXP-001's provisional cells, `--settings`, `stream-json`), and **one attempt under its budget** — the wall clock, `max_turns` and the cumulative-token stop enforced by the platform, a console break then a **process-tree kill**, an `AttemptRecord` artifact, and one `lane.turn` ledger row per model response (**no live attempt yet**: it waits for the 2026-12-09 sign-in renewal). **The first real change has now run** against Arrow (2026-12-07, `docs/e1-first-live-change.md`): three attempts, the source and test change verified by hand (20 passed; the three new tests fail at the base commit), ~$0.40 list-cost, metered $0.00. **E1 continues (E1.5–E1.6);
 E2 and later are locked.**
 
 - Planning workspace (local, not this repo): `C:\Python Projects\AI Coding\SteerMe`
@@ -25,7 +25,8 @@ E2 and later are locked.**
   record, the drill, and every implementation reading), `docs/e1.1-workspace.md` (the mirror, the pinned worktree, V0,
   the split diff, the platform commit and release — with the recorded demo), `docs/e1.2-adapter.md` (the harness contract, one attempt's stops and record, the
   ledger row, the Claude Code adapter), `docs/e1-closing-row.md` (T-29: an accepted change closes completed, no
-  delivery).
+  delivery), `docs/e1-first-live-change.md` (the first real model run: four defects, the red-before-fix evidence,
+  the spend).
 
 ## Run it
 
@@ -56,7 +57,7 @@ uv run steerme workspace commit T-000001 --message "…"  # the platform's commi
 uv run steerme workspace release T-000001               # after the task closes: delete wt/<task> and its branch
 uv run steerme attempt probe                              # the capability profile (version + hash now, cells from EXP-001)
 uv run steerme attempt run T-000001 --driver fake --wall-s 30 --max-tokens 50000   # one attempt, no model
-uv run pytest                                              # 365 tests, behaviour against the real store
+uv run pytest                                              # 369 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:

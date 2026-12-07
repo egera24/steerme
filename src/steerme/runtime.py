@@ -483,7 +483,11 @@ class FakeRuntime:
             except subprocess.TimeoutExpired:  # pragma: no cover - kill_tree already ran
                 orphans = kill_tree(process.pid)
                 killed = True
-        result = CloseResult(exit_code=process.returncode if process else 0, killed=killed, orphans=orphans)
+        result = CloseResult(
+            exit_code=process.returncode if process is not None else self.behaviour.exit_code,
+            killed=killed,
+            orphans=orphans,
+        )
         self._closed[ref.session_id] = result
         return result
 
