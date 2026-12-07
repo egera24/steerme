@@ -338,6 +338,16 @@ def verify(conn: psycopg.Connection, artifact_id: str) -> VerifyResult:
             ARTIFACT_INVALID,
             f"artifact {artifact_id} is a {row['kind']!r} artifact, not an audit_export",
         )
+    if row["redaction_state"] == "quarantined":
+        raise Refusal(
+            ARTIFACT_INVALID,
+            f"artifact {artifact_id} is quarantined: a secret-shaped finding makes it unusable as "
+            "evidence",
+            detail=(
+                "the incident is recorded; a quarantined packet is excluded from the evidence set "
+                "(data-model.md §6) and is never re-verified as an export"
+            ),
+        )
     content = _read_artifact_bytes(row["uri"])
     digest = hashlib.sha256(content).hexdigest()
     if digest != row["sha256"]:

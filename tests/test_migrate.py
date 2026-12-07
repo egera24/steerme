@@ -52,8 +52,8 @@ def test_first_migration_creates_the_seven_tables_and_the_log(migrated, owner_co
 
 def test_the_schema_version_is_current(migrated, owner_conn, migrations):
     state = migrate.status(owner_conn, migrations)
-    assert state.current_version == 5
-    assert state.expected_version == 5
+    assert state.current_version == 6
+    assert state.expected_version == 6
     assert state.pending == ()
     assert state.unexpected == ()
     assert state.checksum_mismatches == ()
@@ -63,7 +63,7 @@ def test_replay_is_idempotent(migrated, owner_conn, migrations):
     applied_again = migrate.apply(owner_conn, migrations)
     assert applied_again == ()
     count = owner_conn.execute("SELECT count(*) AS n FROM schema_migration").fetchone()["n"]
-    assert count == 5
+    assert count == 6
 
 
 def test_an_edited_migration_refuses(migrated, owner_conn, tmp_path: Path):
@@ -83,32 +83,32 @@ def test_an_edited_migration_refuses(migrated, owner_conn, tmp_path: Path):
 def test_unknown_applied_version_refuses(migrated, owner_conn, migrations):
     owner_conn.execute(
         "INSERT INTO schema_migration (version, name, sha256) "
-        "VALUES (6, '0006_from_another_build', repeat('a', 64))"
+        "VALUES (7, '0007_from_another_build', repeat('a', 64))"
     )
     owner_conn.commit()
     refusal = assert_refusal(
         SCHEMA_VERSION_MISMATCH, lambda: migrate.ensure_current(owner_conn, migrations)
     )
-    assert "version 6" in refusal.message
+    assert "version 7" in refusal.message
 
 
 def test_pending_migration_is_reported_and_then_applied(migrated, owner_conn, tmp_path: Path):
     copy = tmp_path / "migrations"
     shutil.copytree(repo_root() / "migrations", copy)
-    (copy / "0006_noop.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    (copy / "0007_noop.sql").write_text("SELECT 1;\n", encoding="utf-8")
     with_two = migrate.discover(copy)
 
     state = migrate.status(owner_conn, with_two)
-    assert [item.version for item in state.pending] == [6]
-    assert state.expected_version == 6
+    assert [item.version for item in state.pending] == [7]
+    assert state.expected_version == 7
     refusal = assert_refusal(
         SCHEMA_VERSION_MISMATCH, lambda: migrate.ensure_current(owner_conn, with_two)
     )
     assert "not applied" in refusal.message
 
     applied = migrate.apply(owner_conn, with_two)
-    assert [item.version for item in applied] == [6]
-    assert migrate.status(owner_conn, with_two).current_version == 6
+    assert [item.version for item in applied] == [7]
+    assert migrate.status(owner_conn, with_two).current_version == 7
 
 
 def test_an_empty_migrations_directory_refuses(tmp_path: Path):
@@ -129,3 +129,4 @@ def test_the_database_starting_from_nothing_refuses_start(owner_conn):
         lambda: startup.check_schema(owner_conn, repo_root() / "migrations"),
     )
     assert "not applied" in refusal.message
+

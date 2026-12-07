@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import psycopg
 
 from . import eventlog, secretscan
+from .canonical import canonical_timestamp
 from .paths import artifacts_dir
 from .refusal import ARTIFACT_INVALID, Refusal
 
@@ -130,6 +132,7 @@ def register(
                 "artifact_id": artifact_id,
                 "findings": len(findings),
                 "patterns": sorted({finding.pattern for finding in findings}),
+                "opened_at": canonical_timestamp(datetime.now(UTC)),
             },
         )
     return ArtifactRef(id=artifact_id, sha256=digest, uri=uri, bytes=len(content))

@@ -66,11 +66,28 @@ def db_available() -> bool:
     )
 
 
+def assert_test_database(conn: psycopg.Connection) -> None:
+    """Refuse to reset anything whose name does not end in ``_test`` (the fixture drops a schema).
+
+    The default DSNs already point at ``steerme_test``; this guard is the second line, because an
+    environment override (``STEERME_TEST_OWNER_DSN``) copied from ``STEERME_OWNER_DSN`` would
+    otherwise wipe the development store's restored E0 record on the next test run.
+    """
+    row = conn.execute("SELECT current_database() AS db").fetchone()
+    name = str(row["db"])
+    if not name.endswith("_test"):
+        raise RuntimeError(
+            f"refusing to reset database {name!r}: the suite only resets *_test databases; "
+            "check STEERME_TEST_OWNER_DSN and STEERME_TEST_DSN"
+        )
+
+
 @pytest.fixture()
 def owner_conn(db_available: bool) -> Iterator[psycopg.Connection]:
     """Schema owner connection on an empty public schema. Not autocommit: tests commit."""
     with _connect(TEST_OWNER_DSN) as conn:
         conn.execute("SET TIME ZONE 'UTC'")
+        assert_test_database(conn)
         conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
         conn.execute("CREATE SCHEMA public")
         # PostgreSQL 15+ keeps USAGE (but not CREATE) for PUBLIC on the default public schema;
@@ -89,7 +106,7 @@ def migrations() -> tuple[migrate.Migration, ...]:
 @pytest.fixture()
 def migrated(owner_conn: psycopg.Connection, migrations: tuple[migrate.Migration, ...]):
     applied = migrate.apply(owner_conn, migrations)
-    assert [item.version for item in applied] == [1, 2, 3, 4, 5]
+    assert [item.version for item in applied] == [1, 2, 3, 4, 5, 6]
     owner_conn.commit()
     return owner_conn
 

@@ -17,7 +17,7 @@ from steerme.artifacts import register as register_artifact
 from steerme.canonical import canonical_json_bytes
 from steerme.paths import repo_root
 from steerme.policy import PolicyRequest, PolicyTable
-from steerme.refusal import CONFLICT, POLICY_DENIED, PROTOCOL, Refusal
+from steerme.refusal import ARTIFACT_INVALID, CONFLICT, POLICY_DENIED, PROTOCOL, Refusal
 from conftest import CONFIG_DIR, seed_task
 
 OWNER = "human:owner"
@@ -482,6 +482,7 @@ def test_a_secret_shaped_artifact_is_quarantined_and_recorded(app_conn, owner_co
     ).fetchone()
     assert incident["payload"]["class"] == "secret"
     assert incident["payload"]["summary_ref"] == artifact.id
+    assert incident["payload"]["opened_at"]
     packet = audit.build_packet(app_conn, "T-000600")
     assert artifact.id not in {item["id"] for item in packet["artifacts"]}
     assert fake not in canonical_json_bytes(packet).decode()
@@ -547,3 +548,101 @@ def test_an_unknown_ambiguity_class_is_a_malformed_request():
         parse_request({**base_request(), "ambiguity": {"class": "AMB-99"}})
     assert caught.value.code == PROTOCOL
     assert "AMB-99" in caught.value.message
+
+
+# --- S33: the approval record cannot be deleted, rewritten or resurrected ----
+
+
+def test_a_decided_approval_cannot_be_deleted(app_conn, owner_conn, table, task, aut_home):
+    """data-model §10 invariant 4: the runtime role cannot DELETE a decided approval."""
+    import psycopg
+
+    requested = approvals.request(app_conn, task, "change", table=table)
+    approvals.decide(
+        app_conn,
+        requested.approval_id,
+        actor=OWNER,
+        decision="approve",
+        reason="approved",
+        shown_evidence_hash=requested.evidence_hash,
+        shown_policy_version=requested.policy_version,
+        spent_minutes=3,
+        current_policy_version=table.policy_version,
+    )
+    app_conn.commit()
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        app_conn.execute("DELETE FROM approval WHERE id = %s", (requested.approval_id,))
+    app_conn.rollback()
+    # The owner could DELETE, but the trigger refuses it as well.
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation):
+        owner_conn.execute("DELETE FROM approval WHERE id = %s", (requested.approval_id,))
+    owner_conn.rollback()
+
+
+def test_an_invalidation_cannot_be_cleared(app_conn, table, task):
+    """A stale approval cannot be resurrected by clearing invalidated_by (S33/B1)."""
+    import psycopg
+
+    requested = approvals.request(app_conn, task, "change", table=table)
+    app_conn.commit()
+    approvals.invalidate(app_conn, requested.approval_id, cause="policy_change")
+    app_conn.commit()
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation):
+        app_conn.execute(
+            "UPDATE approval SET invalidated_by = NULL, invalidated_at = NULL WHERE id = %s",
+            (requested.approval_id,),
+        )
+    app_conn.rollback()
+
+
+def test_an_approval_cannot_be_reassigned_to_another_task(app_conn, table, task):
+    """The row's id and task_id are part of the terminal record (S33/B1)."""
+    import psycopg
+
+    requested = approvals.request(app_conn, task, "change", table=table)
+    app_conn.commit()
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation):
+        app_conn.execute(
+            "UPDATE approval SET task_id = 'T-999999' WHERE id = %s", (requested.approval_id,)
+        )
+    app_conn.rollback()
+
+
+def test_a_quarantined_artifact_is_never_a_valid_export(app_conn, owner_conn, aut_home):
+    """A secret-shaped export is quarantined and can never be re-verified as evidence (S33/B5)."""
+    seed_task(owner_conn, task_id="T-000800")
+    owner_conn.commit()
+    fake = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
+    artifact = register_artifact(
+        app_conn,
+        ("audit packet " + fake).encode(),
+        kind="audit_export",
+        scope="task",
+        data_class="internal",
+        media_type="application/json",
+        task_id="T-000800",
+    )
+    app_conn.commit()
+    with pytest.raises(Refusal) as caught:
+        audit.verify(app_conn, artifact.id)
+    assert caught.value.code == ARTIFACT_INVALID
+    assert "quarantined" in caught.value.message
+
+
+def test_the_test_fixture_refuses_to_reset_a_non_test_database():
+    """The conftest guard: a copy-pasted DSN must not wipe the development store (S33/A5)."""
+    from conftest import assert_test_database
+
+    class _Conn:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def execute(self, *_args, **_kwargs):
+            return self
+
+        def fetchone(self):
+            return {"db": self.name}
+
+    assert_test_database(_Conn("steerme_test"))
+    with pytest.raises(RuntimeError):
+        assert_test_database(_Conn("steerme"))

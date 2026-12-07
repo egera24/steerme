@@ -184,3 +184,15 @@ def test_append_refuses_outside_a_transaction(db_available):
                 conn=autocommit_conn, type="config.loaded", actor="system", payload={}
             )
         assert caught.value.code == EVENT_INVALID
+
+
+def test_a_multi_segment_event_type_is_accepted(app_conn):
+    """events.md §4 catalogues agent.session.started; the type grammar is one or more dots (S33/B7)."""
+    event = eventlog.append(
+        app_conn,
+        type="agent.session.started",
+        actor="system",
+        payload={"harness": "dsh", "version": "0.1.0"},
+    )
+    app_conn.commit()
+    assert event.type == "agent.session.started"

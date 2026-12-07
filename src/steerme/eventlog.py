@@ -55,7 +55,7 @@ MAX_PAYLOAD_BYTES = 8 * 1024
 #: privilege on the log, and PostgreSQL requires one of those for a table lock.
 APPEND_LOCK_KEY = 1_091_540_833
 
-EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
+EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 DATA_CLASSES = frozenset({"public", "internal", "confidential", "restricted"})
 
 
@@ -121,7 +121,8 @@ def _validate(
     if not EVENT_TYPE_PATTERN.match(event_type):
         raise Refusal(
             EVENT_INVALID,
-            f"event type {event_type!r} is not '<entity>.<verb>' from the catalogue (events.md §3)",
+            f"event type {event_type!r} is not one of the catalogue's dotted types "
+            f"(events.md §3; `agent.session.started` is a valid three-segment type)",
         )
     if not (
         actor in {"system", "policy", "operator"}
