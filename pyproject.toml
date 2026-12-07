@@ -1,6 +1,6 @@
 [project]
 name = "steerme-platform"
-version = "0.1.0"
+version = "0.2.0"
 description = "SteerMe — control plane (E0 Foundations)"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -30,3 +30,4 @@ addopts = "-ra"
 markers = [
     "db: requires the local steerme-postgres container (127.0.0.1:5433)",
 ]
+

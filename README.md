@@ -8,10 +8,11 @@ irreversible actions.
 schema, a tampered event chain or a failed **policy self-test**; it takes a plain-language request through a
 **mechanically deterministic intake** (`READY` / `READY-BY-TRIAGE` / `ASK` / `REFUSE(code)` with the 11 coded
 refusals), writes the task and its events in one transaction, guards every state transition, exports one task's audit
-packet re-verified on read, decides every action through **one fail-closed decision point** whose ceilings are the
-autonomy matrix as data, records **one approval row per gate — bound to the evidence and the policy version, with no
-expiry** — and has run the **crash drill**: kill -9 mid-step, restart, reconcile, resume at a step boundary, and a
-stale fence that commits nothing. E1 and later are locked.
+packet re-verified on read, decides action **A1 (intake), A3 (claim) and every `policy check`** through **one
+fail-closed decision point** whose ceilings are the autonomy matrix as data, records **one approval row per gate —
+bound to the evidence and the policy version, with no expiry** — and has run the **crash drill**: kill -9 mid-step,
+restart, reconcile, resume at a step boundary, and a stale fence that commits nothing. **E1 is unlocked (D-071) and not
+started; E2 and later are locked.**
 
 - Planning workspace (local, not this repo): `C:\Python Projects\AI Coding\SteerMe`
 - Reference architecture and decisions live there (`DECISIONS.md`, `design/`, `docs/`, `research/notes/`).
@@ -40,7 +41,7 @@ uv run steerme policy selftest                          # the five startup check
 uv run steerme approval request T-000001 --gate change  # one row, bound to evidence + policy_version
 uv run steerme approval check P-000001-01               # valid? (age is never a factor)
 uv run steerme drill run                                # kill -9 mid-step, restart, reconcile, fence
-uv run pytest                                              # 243 tests, behaviour against the real store
+uv run pytest                                              # 278 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:
@@ -50,7 +51,7 @@ platform     steerme 0.2.0 (python 3.14.5)
 postgres     16.16 (steerme_app@steerme, port 5433)
 config       policy_version 1241f2f6d66c1d9a (files_hash 1241f2f6d66c1d9a..., autonomy.yaml 799604453910f4e9, policy.yaml c1cfc816ea5e6736)
 policy       selftest ok (5 checks; deny is the only fail-closed answer)
-schema       version 4 (4 of 4 migration(s) applied)
+schema       version 6 (6 of 6 migration(s) applied)
 chain        tip seq 34, 32 link(s) verified before start
 reconcile    2 open task(s)
 status       started (pid 12345); Ctrl+C or 'steerme stop' stops it
@@ -84,7 +85,8 @@ src/steerme/      cli, config loader, migration runner, event log, startup contr
                     policy decision point, approval record, drill worker, secret scan
 migrations/         numbered forward-only SQL (0001 the seven tables + log + permissions, immutable;
                     0002 the task id sequence and lookup index; 0003 the chain's position from the chain;
-                    0004 run.harness gains the honest value 'none')
+                    0004 run.harness gains the honest value 'none'; 0005 a decided approval is immutable;
+                    0006 approval DELETE/TRUNCATE + invalidation finality, multi-segment event types, review store)
 config/             git-tracked configuration; `policy_version` is its hash. autonomy.yaml holds the
                     autonomy matrix §5 ceilings, the §5.2 launch setting and the approval tiers as data
 infra/postgres/     the dedicated store's compose file and one-time bootstrap
