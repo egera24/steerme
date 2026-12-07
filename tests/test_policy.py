@@ -252,3 +252,33 @@ def test_an_administrative_allow_is_narrated(app_conn, aut_home, table):
     assert decision.outcome == "allow"
     types = [row["type"] for row in app_conn.execute("SELECT type FROM event").fetchall()]
     assert types == ["policy.decided"]
+
+
+# --- S33: an external service never inherits the human grant -----------------
+
+
+@pytest.mark.parametrize(
+    ("action", "tier", "expected"),
+    [
+        # L0: the human performs the action (the matrix's A6b@RSK3 cell)
+        ("A6b", "RSK3", "deny"),
+        # L0 at A1@RSK4
+        ("A1", "RSK4", "deny"),
+        # L1: a human approves each instance
+        ("A8", "RSK2", "ask"),
+        # L3: the agent path allows
+        ("A4", "RSK1", "allow"),
+    ],
+)
+def test_an_external_actor_has_no_human_authority(table, action, tier, expected):
+    """`external:<service>` is in the event actor grammar but is not a human (S33 finding A1)."""
+    decision = evaluate(request(action=action, effect_tier=tier, actor="external:github"), table)
+    assert decision.outcome == expected
+
+
+def test_an_external_actor_cannot_enact_a_self_change(table):
+    decision = evaluate(
+        request(action="A9", effect_tier="RSK3", actor="external:github"), table
+    )
+    assert decision.outcome == "deny"
+    assert decision.code == "ESC-06"

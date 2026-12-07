@@ -27,6 +27,12 @@ I-8; the mapping below is the encoding, and it changes no gate, ceiling or polic
 A ``system`` actor (the platform itself) may perform an L2+ cell but never an L1/L0 one: it has no
 authority to take a human decision, so it parks (``ask``).
 
+An ``external:<service>`` actor (a webhook, a CI runner, a provider callback — a valid actor in the
+event envelope) has **no human authority** either: it is treated exactly like an agent — ``deny``
+at L0, ``ask`` at L1, ``allow`` at L2+ — and it may never enact a self-change. Before this reading
+was written, an external actor fell through the agent/system branches into the human allow and
+could take A6b@RSK3 (the E0 review's blocker).
+
 **Two rules come before the level:** a **self-change** (action ``A9``, or ``flags.self_change`` for
 a policy/CI/``AGENTS.md``/matrix path) is ``deny`` + ESC-06 for an agent and ``ask`` + ESC-06 for a
 human-enacted change (FR-POL-05); and a **first-run** flag is ``ask`` until an approval is recorded
@@ -340,8 +346,13 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
             rule="protocol",
         )
     agent = actor.startswith("agent:")
+    external = actor.startswith("external:")
     human = actor.startswith("human:") or actor == "operator"
     system = actor == "system"
+    # An external service is not a human: it carries no human authority, so it takes the agent's
+    # path (deny at L0, ask at L1, allow at L2+). This branch exists so the final human return is
+    # reached only by a human actor (fail closed; the E0 review's blocker).
+    actor_label = "an external service" if external else "the agent"
 
     # 3. The matrix. `forbidden` (✖), `none` (—) and `out_of_scope` are denials before any other
     #    rule: a prohibited cell cannot be rescued by a flag (matrix §5: "no level, no exception").
@@ -422,7 +433,7 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
     #    config/**, .github/**, AGENTS.md, prompts/** or the matrix is a self-change even when the
     #    caller forgot to set the flag. FR-POL-05 / ESC-06.
     if action == "A9" or request.self_change or is_self_change_path(request.path):
-        if agent or system:
+        if agent or system or external:
             return _decision(
                 request,
                 table,
@@ -481,7 +492,7 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
             rule="level",
             level=level,
         )
-    if agent:
+    if agent or external:
         if rank >= _RANK["L2"]:
             return _decision(
                 request,
@@ -498,8 +509,8 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
                 table,
                 outcome="ask",
                 reason=(
-                    "L1: the agent proposes one action at a time and a human approves this instance "
-                    "before it executes"
+                    f"L1: {actor_label} proposes one action at a time and a human approves this "
+                    "instance before it executes"
                 ),
                 grant_cell=grant,
                 rule="level",
@@ -510,8 +521,8 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
             table,
             outcome="deny",
             reason=(
-                "L0: the agent may advise only; the human performs this action, so an agent request "
-                "to perform it is outside the grant"
+                f"L0: {actor_label} may advise only; the human performs this action, so a "
+                "non-human request to perform it is outside the grant"
             ),
             grant_cell=grant,
             rule="level",
@@ -542,14 +553,25 @@ def _evaluate(request: PolicyRequest, table: PolicyTable) -> Decision:
             level=level,
         )
 
+    if human:
+        return _decision(
+            request,
+            table,
+            outcome="allow",
+            reason=f"{action} at {tier}: the human holds the {level} grant and performs the act",
+            grant_cell=grant,
+            rule="level",
+            level=level,
+        )
+
+    # Unreachable for the actor grammar above; a new actor kind must not inherit the human grant.
     return _decision(
         request,
         table,
-        outcome="allow",
-        reason=f"{action} at {tier}: the human holds the {level} grant and performs the act",
+        outcome="deny",
+        reason=f"actor {actor!r} is not a human, agent, external service, system or operator",
         grant_cell=grant,
-        rule="level",
-        level=level,
+        rule="protocol",
     )
 
 def _administrative(request: PolicyRequest, decision: Decision) -> bool:
