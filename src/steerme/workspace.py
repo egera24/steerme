@@ -224,9 +224,10 @@ class DiffSet:
     binary_files: tuple[str, ...] = field(default_factory=tuple)
 
     def render(self) -> str:
+        source_files = [item for item in self.files_changed if item not in self.test_files]
         return "\n".join(
             [
-                f"source.diff   {self.source_ref}  {self.source_sha256}  ({len(self.files_changed)} file(s), "
+                f"source.diff   {self.source_ref}  {self.source_sha256}  ({len(source_files)} file(s), "
                 f"+{self.insertions}/-{self.deletions})",
                 f"test.diff     {self.test_ref}  {self.test_sha256}  ({len(self.test_files)} file(s))",
                 f"files         {' '.join(self.files_changed) or 'none'}",
@@ -262,19 +263,30 @@ class ReleaseReport:
     path: Path
     branch: str
     removed: bool
-    branch_deleted: bool
+    branch_before: bool
+    branch_after: bool
     other_worktrees: tuple[str, ...]
     source_clean: bool | None
+
+    @property
+    def branch_deleted(self) -> bool:
+        return self.branch_before and not self.branch_after
 
     def render(self) -> str:
         if self.source_clean is None:
             source = "not a local path: not checked"
         else:
-            source = "clean" if self.source_clean else "NOT CLEAN"
+            source = "clean" if self.source_clean else "NOT CLEAN (a change outside this workspace)"
+        if not self.branch_before:
+            branch = "no branch (nothing to delete)"
+        elif self.branch_deleted:
+            branch = "deleted"
+        else:
+            branch = "STILL PRESENT (delete it by hand; the task's branch outlived its worktree)"
         return "\n".join(
             [
                 f"worktree      {self.path}  {'removed' if self.removed else 'already absent'}",
-                f"branch        {self.branch}  {'deleted' if self.branch_deleted else 'already absent'}",
+                f"branch        {self.branch}  {branch}",
                 f"worktrees     {', '.join(self.other_worktrees) or 'none (the mirror only)'}",
                 f"source repo   {source}",
             ]
@@ -1164,6 +1176,7 @@ def release(conn: psycopg.Connection, task_id: str, *, config: Any) -> ReleaseRe
         )
     record = project_record(config, task["repo_id"])
     mirror = record.mirror_path
+    branch_before = _branch_of(mirror, workspace.branch) is not None
     removed = False
     if workspace.path.exists():
         _stdout, _stderr, returncode = _run_git(
@@ -1176,10 +1189,10 @@ def release(conn: psycopg.Connection, task_id: str, *, config: Any) -> ReleaseRe
         removed = not workspace.path.exists()
     else:
         _run_git(["-C", str(mirror), "worktree", "prune"], what="the worktree prune")
-    _stdout, _stderr, branch_code = _run_git(
+    _stdout, _stderr, _branch_code = _run_git(
         ["-C", str(mirror), "branch", "-D", workspace.branch], what="the branch removal"
     )
-    branch_deleted = branch_code == 0 and _branch_of(mirror, workspace.branch) is None
+    branch_after = _branch_of(mirror, workspace.branch) is not None
     source_clean: bool | None = None
     source = Path(record.remote)
     if source.is_dir():
@@ -1206,7 +1219,8 @@ def release(conn: psycopg.Connection, task_id: str, *, config: Any) -> ReleaseRe
         path=workspace.path,
         branch=workspace.branch,
         removed=removed,
-        branch_deleted=branch_deleted,
+        branch_before=branch_before,
+        branch_after=branch_after,
         other_worktrees=tuple(others),
         source_clean=source_clean,
     )
