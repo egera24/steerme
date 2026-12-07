@@ -883,6 +883,11 @@ def _append_ready(
     return event.seq
 
 
+def recorded(conn: psycopg.Connection, task_id: str) -> Workspace:
+    """The task's recorded workspace (from its ``workspace.ready``), or a ``conflict``."""
+    return _workspace_from_payload(task_id, _recorded_workspace(conn, task_id))
+
+
 def verify(conn: psycopg.Connection, task_id: str) -> Provenance:
     """Re-run V0 on the task's workspace. A failure is recorded as a coded refusal."""
     task = _task_row(conn, task_id)
@@ -1271,6 +1276,7 @@ __all__ = [
     "project_record",
     "projects",
     "provenance",
+    "recorded",
     "release",
     "verify",
 ]

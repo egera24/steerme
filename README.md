@@ -15,7 +15,7 @@ restart, reconcile, resume at a step boundary, and a stale fence that commits no
 mirror clone per repository (`config/projects.yaml`), a **pinned worktree per task** at its base commit, **V0**
 provenance (base present, tree clean, declared toolchain resolvable) refusing `RQ-07`/`RQ-10`, the **split
 `source.diff`/`test.diff`** as content-addressed artifacts, the platform's **commit** with a machine identity and
-`Task-Id`/`Run-Id`/`Risk-Tier` trailers, and a `release` that touches only `wt/<task>`. **E1 continues (E1.2–E1.6);
+`Task-Id`/`Run-Id`/`Risk-Tier` trailers, and a `release` that touches only `wt/<task>`. **E1.2** adds the adapter: the I-1 contract and its `fake` conformance harness, the Claude Code adapter (probe from the installed binary + EXP-001's provisional cells, `--settings`, `stream-json`), and **one attempt under its budget** — the wall clock, `max_turns` and the cumulative-token stop enforced by the platform, a console break then a **process-tree kill**, an `AttemptRecord` artifact, and one `lane.turn` ledger row per model response (**no live attempt yet**: it waits for the 2026-12-09 sign-in renewal). **E1 continues (E1.3–E1.6);
 E2 and later are locked.**
 
 - Planning workspace (local, not this repo): `C:\Python Projects\AI Coding\SteerMe`
@@ -51,7 +51,9 @@ uv run steerme workspace verify T-000001                # V0: base present, tree
 uv run steerme workspace diff T-000001 --verify         # split source.diff / test.diff, re-read and re-hash
 uv run steerme workspace commit T-000001 --message "…"  # the platform's commit: machine identity + three trailers
 uv run steerme workspace release T-000001               # after the task closes: delete wt/<task> and its branch
-uv run pytest                                              # 326 tests, behaviour against the real store
+uv run steerme attempt probe                              # the capability profile (version + hash now, cells from EXP-001)
+uv run steerme attempt run T-000001 --driver fake --wall-s 30 --max-tokens 50000   # one attempt, no model
+uv run pytest                                              # 348 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:
@@ -61,9 +63,9 @@ platform     steerme 0.2.0 (python 3.14.5)
 postgres     16.16 (steerme_app@steerme, port 5433)
 config       policy_version 6fea21572ff0072b (files_hash 6fea21572ff0072b..., autonomy.yaml 799604453910f4e9, policy.yaml c1cfc816ea5e6736, projects.yaml e4adf717a481f50b)
 policy       selftest ok (5 checks; deny is the only fail-closed answer)
-schema       version 6 (6 of 6 migration(s) applied)
-chain        tip seq 172, 100 link(s) verified before start
-reconcile    12 open task(s), 3 stale approval(s) invalidated (policy_change)
+schema       version 7 (7 of 7 migration(s) applied)
+chain        tip seq 203, 100 link(s) verified before start
+reconcile    11 open task(s)
 status       boot check passed (no run lock taken; the platform is not running)
 ```
 
@@ -94,11 +96,14 @@ REFUSED [policy_denied]: policy denied A6b@RSK3=L0 (ceiling L0, launch L0)
 src/steerme/      cli, config loader, migration runner, event log, startup contract, artifacts,
                     taxonomy, AC grammar, intake decision, task service, transition guard, audit export,
                     policy decision point, approval record, drill worker, secret scan, workspace manager
-                    (mirror, pinned worktree, V0, split diff, platform commit, release)
+                    (mirror, pinned worktree, V0, split diff, platform commit, release), the harness contract
+                    and the fake conformance adapter, the attempt runner (stops, tree kill, record, ledger),
+                    the Claude Code adapter
 migrations/         numbered forward-only SQL (0001 the seven tables + log + permissions, immutable;
                     0002 the task id sequence and lookup index; 0003 the chain's position from the chain;
                     0004 run.harness gains the honest value 'none'; 0005 a decided approval is immutable;
-                    0006 approval DELETE/TRUNCATE + invalidation finality, multi-segment event types, review store)
+                    0006 approval DELETE/TRUNCATE + invalidation finality, multi-segment event types, review store;
+                    0007 run.harness gains the conformance adapter's value 'fake')
 config/             git-tracked configuration; `policy_version` is its hash. autonomy.yaml holds the
                     autonomy matrix §5 ceilings, the §5.2 launch setting and the approval tiers as data;
                     projects.yaml holds one repository record per repo_id (mirror, remote, visibility,

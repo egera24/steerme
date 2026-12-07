@@ -26,9 +26,9 @@ from typing import Callable
 
 import psycopg
 
-from . import approvals, artifacts, audit, config as config_module, db, drill, paths, policy, startup, tasks
+from . import approvals, artifacts, attempt, audit, claude_code, config as config_module, db, drill, paths, policy, startup, tasks
 from . import migrate as migrations_module
-from . import workspace
+from . import runtime, workspace
 from .intake import evaluate, parse_request
 from .refusal import (
     DATABASE_ERROR,
@@ -529,6 +529,153 @@ def cmd_workspace_release(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# The attempt (E1.2): one adapter attempt under its budget, no retry
+# ---------------------------------------------------------------------------
+
+
+def cmd_attempt_probe(args: argparse.Namespace) -> int:
+    """The capability probe: version and hash measured now, the behaviour cells from EXP-001."""
+    adapter = claude_code.ClaudeCodeRuntime(
+        settings_path=Path(args.settings) if args.settings else None
+    )
+    capabilities = adapter.probe()
+    rsk2, rsk2_why = capabilities.eligible_for("RSK2")
+    print(f"harness       {capabilities.harness} {capabilities.version}")
+    print(f"sha256        {capabilities.exe_sha256}")
+    print(f"probed        {capabilities.probed_at}  (provisional: {capabilities.provisional})")
+    print(f"source        {capabilities.probe_source}")
+    print(
+        f"cells         blocking_gate {capabilities.blocking_gate}, resume {capabilities.resume}, "
+        f"stream {capabilities.event_stream}, usage {capabilities.usage_reporting}"
+    )
+    print(f"stop latency  {capabilities.stop_latency_ms} ms")
+    print(f"RSK2          {'eligible' if rsk2 else 'NOT eligible'} — {rsk2_why}")
+    return 0
+
+
+def _fake_runtime(kind: str, task_id: str) -> runtime.FakeRuntime:
+    """The conformance harness's scripted behaviours (no model, real processes where it matters)."""
+    usage = {"input_uncached": 1200, "cache_read": 400, "cache_write": 100, "output": 300, "reasoning_out": 0}
+    behaviours = {
+        "finish": runtime.FakeBehaviour(
+            events=(
+                runtime.RuntimeEvent(kind="session_started"),
+                runtime.RuntimeEvent(kind="turn_started"),
+                runtime.RuntimeEvent(kind="usage", usage=usage),
+                runtime.RuntimeEvent(kind="tool_call", text="Read"),
+            )
+        ),
+        "tokens": runtime.FakeBehaviour(
+            events=tuple(
+                event
+                for _ in range(3)
+                for event in (
+                    runtime.RuntimeEvent(kind="turn_started"),
+                    runtime.RuntimeEvent(kind="usage", usage=usage),
+                )
+            )
+        ),
+        "hang": runtime.FakeBehaviour(
+            finishes=False, stops_on_interrupt=False, process="hang"
+        ),
+        "stop": runtime.FakeBehaviour(finishes=False, stops_on_interrupt=True),
+    }
+    if kind not in behaviours:
+        raise Refusal(PROTOCOL, f"unknown fake behaviour {kind!r}; pick one of {sorted(behaviours)}")
+    return runtime.FakeRuntime(behaviours[kind], marker_dir=paths.run_dir() / f"fake-{task_id}")
+
+
+def cmd_attempt_run(args: argparse.Namespace) -> int:
+    """Claim one task (T-06), run one attempt under its budget, and print what happened."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    conn = db.connect(db.app_dsn())
+    try:
+        ws = workspace.recorded(conn, args.task_id)
+        if not ws.path.exists():
+            raise Refusal(CONFLICT, f"the workspace {ws.path} does not exist; prepare it first")
+        if args.driver == "fake":
+            adapter = _fake_runtime(args.fake, args.task_id)
+        else:
+            if not args.settings:
+                raise Refusal(
+                    PROTOCOL,
+                    "a claude-code attempt needs --settings (EXP-001's Gate A); none was given",
+                )
+            adapter = claude_code.ClaudeCodeRuntime(settings_path=Path(args.settings))
+        capabilities = adapter.probe()
+        claim = drill.claim_task(
+            conn,
+            worker_id=args.worker_id,
+            lease_seconds=args.lease_seconds,
+            table=policy.PolicyTable.from_config(loaded),
+            task_id=args.task_id,
+            harness=capabilities.harness,
+            harness_version=capabilities.version,
+            harness_sha256=capabilities.exe_sha256,
+            lane_id=args.lane_id,
+            model_alias=args.model_alias,
+            isolation_label="T0 worktree prepared by E1.1; isolation tiers are E4/E7",
+            workspace_ref=ws.workspace_ref,
+            stage="implement",
+            step_kind="model",
+            step_label=f"implement: one {capabilities.harness} attempt",
+        )
+        if claim is None:
+            print("status        no task to claim (it is not queued, or the WIP cap is reached)")
+            return 1
+        conn.commit()
+        request = runtime.StartRequest(
+            workspace_path_ref=str(ws.path),
+            branch=ws.branch,
+            base_commit=ws.base_commit,
+            instruction_ref=args.instruction_ref or "task request artifact",
+            role=args.role,
+            model_alias=args.model_alias,
+            lane_id=args.lane_id,
+            budget=runtime.Budget(
+                wall_s=args.wall_s,
+                max_cumulative_tokens=args.max_tokens,
+                max_turns=args.max_turns,
+                max_resident_tokens=(
+                    args.max_resident_tokens
+                    if args.max_resident_tokens is not None
+                    else runtime.ROLE_RESIDENT_TOKENS.get(args.role)
+                ),
+                no_progress_turns=args.no_progress_turns,
+            ),
+            permission_mode=args.permission_mode,
+        )
+        outcome = attempt.run_attempt(
+            conn,
+            claim,
+            runtime=adapter,
+            request=request,
+            worker_id=args.worker_id,
+            approach=args.approach,
+        )
+        conn.commit()
+        payload = outcome.as_payload()
+        if args.json:
+            print(_json(payload))
+            return 0
+        print(f"attempt       {outcome.attempt_id}  ({outcome.run_id} / {outcome.step_id})")
+        print(f"stop          {outcome.stop_reason}" + (f" ({outcome.stopped_by})" if outcome.stopped_by else ""))
+        print(f"wall          {outcome.wall_used_s:.2f}s of {outcome.wall_cap_s:.0f}s")
+        print(f"killed        {outcome.killed_at_cap}  orphans {list(outcome.orphans)}")
+        print(f"turns         {outcome.turns}  tokens {outcome.cumulative_tokens}")
+        print(f"cost          {outcome.cost_usd_total} USD ({outcome.cost_coverage})")
+        print(f"exit          {outcome.exit_code}  error {outcome.error_class or '-'}")
+        print(f"record        {outcome.record_ref}  ledger rows {outcome.ledger_rows}")
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def cmd_policy_check(args: argparse.Namespace) -> int:
     """One decision. A deny is recorded as a ``policy.decided`` event and returned as a refusal."""
     root, config_dir, _migrations = _resolve_paths(args)
@@ -1006,6 +1153,46 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_platform_args(ws_release)
     ws_release.add_argument("task_id")
     ws_release.set_defaults(handler=cmd_workspace_release)
+
+    attempt_parser = subparsers.add_parser(
+        "attempt", help="one harness attempt under its budget: the probe, or a run (E1.2)"
+    )
+    attempt_sub = attempt_parser.add_subparsers(dest="attempt_command", required=True)
+    attempt_probe = attempt_sub.add_parser(
+        "probe", help="the capability profile (version and hash measured now; cells from EXP-001)"
+    )
+    attempt_probe.add_argument("--settings", default=None, help="the --settings file a launch uses")
+    attempt_probe.set_defaults(handler=cmd_attempt_probe)
+    attempt_run = attempt_sub.add_parser(
+        "run", help="claim one task (T-06) and run one attempt under its budget — no retry"
+    )
+    _add_platform_args(attempt_run)
+    attempt_run.add_argument("task_id")
+    attempt_run.add_argument("--driver", choices=("fake", "claude-code"), default="fake")
+    attempt_run.add_argument(
+        "--fake",
+        choices=("finish", "tokens", "hang", "stop"),
+        default="finish",
+        help="the conformance harness's behaviour (the fake driver runs no model)",
+    )
+    attempt_run.add_argument("--wall-s", type=float, required=True, help="the mandatory wall clock")
+    attempt_run.add_argument(
+        "--max-tokens", type=int, required=True, help="the cumulative token stop (required, no default)"
+    )
+    attempt_run.add_argument("--max-turns", type=int, default=runtime.DEFAULT_MAX_TURNS)
+    attempt_run.add_argument("--max-resident-tokens", type=int, default=None)
+    attempt_run.add_argument("--no-progress-turns", type=int, default=runtime.DEFAULT_NO_PROGRESS_TURNS)
+    attempt_run.add_argument("--role", default="implementer")
+    attempt_run.add_argument("--model-alias", default="claude-opus-5-5")
+    attempt_run.add_argument("--lane-id", default="lane-claude")
+    attempt_run.add_argument("--permission-mode", default="deny")
+    attempt_run.add_argument("--instruction-ref", default=None)
+    attempt_run.add_argument("--approach", default="")
+    attempt_run.add_argument("--settings", default=None, help="the --settings file (claude-code only)")
+    attempt_run.add_argument("--worker-id", default="worker-1")
+    attempt_run.add_argument("--lease-seconds", type=int, default=600)
+    attempt_run.add_argument("--json", action="store_true")
+    attempt_run.set_defaults(handler=cmd_attempt_run)
 
     return parser
 

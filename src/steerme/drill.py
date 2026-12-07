@@ -161,13 +161,30 @@ def claim_task(
     table: "policy.PolicyTable | None" = None,
     max_concurrent_tasks: int = 1,
     task_id: str | None = None,
+    harness: str = "none",
+    harness_version: str = "none",
+    harness_sha256: str = NO_HARNESS_SHA256,
+    lane_id: str = "none",
+    model_alias: str = "role:none",
+    isolation_tier: str = "T0",
+    isolation_label: str = "no harness ran: a local, effect-free computation in the worker process",
+    workspace_ref: str = "none",
+    stage: str = "implement",
+    step_kind: str = "tool",
+    step_label: str = STEP_LABEL,
+    input_ref: str | None = None,
 ) -> Claim | None:
-    """T-06 plus one run row, one ``step`` in ``running`` with a fence, and attempt 1.
+    """T-06 plus one run row, one ``running`` step with a fence, and attempt 1.
 
     Two guards the review found missing: the **WIP cap** (``max_concurrent_tasks``, §5's
     concurrency admission — with one worker the claim is refused, not queued), and the **policy
     engine** (A3 at the action's effect tier RSK1, with the task's data class and remaining budget),
     so a denied data class or a spent budget stops the claim instead of starting work.
+
+    **One claim path, two callers (S33 A4).** The E0.5 drill calls it with the defaults (``harness =
+    'none'``, no workspace); E1.2's adapter attempt calls it with the real harness, lane, model,
+    workspace and step, so the WIP cap, the A3 policy decision and the T-06 transition have exactly
+    one implementation. A third caller must extend this function, never copy it.
     """
     if conn.autocommit:
         raise Refusal(CONFLICT, "the worker claims inside a transaction")
@@ -224,17 +241,24 @@ def claim_task(
             model_alias, isolation_tier, isolation_label, workspace_ref, budget_json, egress_mode,
             started_at
         ) VALUES (
-            %(id)s, %(task_id)s, %(workflow)s, 'none', 'none', %(no_hash)s, 'none', 'role:none',
-            'T0', 'no harness ran: a local, effect-free computation in the worker process',
-            'none', %(budget)s, 'none', now()
+            %(id)s, %(task_id)s, %(workflow)s, %(harness)s, %(harness_version)s, %(no_hash)s,
+            %(lane)s, %(model)s, %(tier)s, %(label)s, %(workspace)s, %(budget)s, %(egress)s, now()
         )
         """,
         {
             "id": run_id,
             "task_id": task_id,
             "workflow": tasks.WORKFLOW_VERSION,
-            "no_hash": NO_HARNESS_SHA256,
+            "harness": harness,
+            "harness_version": harness_version,
+            "no_hash": harness_sha256,
+            "lane": lane_id,
+            "model": model_alias,
+            "tier": isolation_tier,
+            "label": isolation_label,
+            "workspace": workspace_ref,
             "budget": _budget(task),
+            "egress": "none",
         },
     )
     step_id = f"S-{task_id.removeprefix('T-')}-001"
@@ -244,16 +268,18 @@ def claim_task(
             id, run_id, seq, stage, kind, label, state, attempt_count, lease_seq,
             lease_expires_at, heartbeat_at, input_ref, started_at
         ) VALUES (
-            %(id)s, %(run)s, 1, 'implement', 'tool', %(label)s, 'running', 1, 1,
+            %(id)s, %(run)s, 1, %(stage)s, %(kind)s, %(label)s, 'running', 1, 1,
             now() + %(lease)s * interval '1 second', now(), %(input)s, now()
         )
         """,
         {
             "id": step_id,
             "run": run_id,
-            "label": STEP_LABEL,
+            "stage": stage,
+            "kind": step_kind,
+            "label": step_label,
             "lease": lease_seconds,
-            "input": task["request_ref"],
+            "input": input_ref or task["request_ref"],
         },
     )
     attempt_id = f"A-{task_id.removeprefix('T-')}-01"
