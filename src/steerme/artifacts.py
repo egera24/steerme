@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 import psycopg
 
@@ -136,3 +137,32 @@ def register(
             },
         )
     return ArtifactRef(id=artifact_id, sha256=digest, uri=uri, bytes=len(content))
+
+
+def read(conn: psycopg.Connection, artifact_id: str) -> bytes:
+    """Read one artifact's bytes and **re-verify** them against the recorded hash.
+
+    The hash is the artifact's identity (data-model.md §3.7, §6): a byte that no longer hashes to
+    the recorded value is not that artifact, and returning it would let a changed diff travel as
+    the reviewed one. Every reader therefore goes through this function, never through the path.
+    """
+    row = conn.execute("SELECT uri, sha256 FROM artifact WHERE id = %s", (artifact_id,)).fetchone()
+    if row is None:
+        raise Refusal(ARTIFACT_INVALID, f"artifact {artifact_id} is not registered")
+    path = artifacts_dir().parent / Path(row["uri"])
+    try:
+        content = path.read_bytes()
+    except OSError as exc:
+        raise Refusal(
+            ARTIFACT_INVALID,
+            f"artifact {artifact_id}: cannot read {path} ({exc.strerror or exc})",
+            detail="the content-addressed bytes are missing; the record names a file the store does not hold",
+        ) from exc
+    digest = hashlib.sha256(content).hexdigest()
+    if digest != row["sha256"]:
+        raise Refusal(
+            ARTIFACT_INVALID,
+            f"artifact {artifact_id}: bytes hash to {digest[:16]}… but {row['sha256'][:16]}… is recorded",
+            detail="an artifact is never edited: a changed file must be registered as a new artifact",
+        )
+    return content

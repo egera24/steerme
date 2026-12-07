@@ -4,14 +4,23 @@ Design: ``design/data-model.md`` §2.1 — runtime files live under ``%USERPROFI
 platform never writes inside the repository. E0.1 uses ``run/`` for the stop request and
 ``artifacts/`` for content-addressed bytes. Both are overridable by environment for tests and for a
 second checkout: ``STEERME_HOME``, and ``STEERME_ROOT`` for the repository root.
+
+E1.1 adds the two workspace locations of ``design/data-model.md`` §5's ``projects.yaml`` record:
+``repos/`` holds one mirror clone per repository id, ``wt/<task>`` one pinned worktree per task
+(``design/interfaces.md`` §5.1, I-4 ``prepare``). :func:`workspace_path` is the **only** function
+that turns a task id into a path, so a worktree can never be created outside ``wt/``.
 """
 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
-from .refusal import PLATFORM_ROOT_NOT_FOUND, RUN_DIR_UNAVAILABLE, Refusal
+from .refusal import PLATFORM_ROOT_NOT_FOUND, PROTOCOL, RUN_DIR_UNAVAILABLE, Refusal
+
+#: The task id's shape (``design/data-model.md`` §2.2: opaque, short, fixed width, ``T-`` prefix).
+TASK_ID_PATTERN = re.compile(r"^T-[0-9]{6}$")
 
 
 def repo_root() -> Path:
@@ -78,3 +87,29 @@ def stop_request_file() -> Path:
 
 def artifacts_dir() -> Path:
     return aut_home() / "artifacts"
+
+
+def repos_dir() -> Path:
+    """One mirror clone per repository id (``aut/repos/<mirror>``)."""
+    return aut_home() / "repos"
+
+
+def worktrees_dir() -> Path:
+    """The one directory worktrees may live under (``aut/wt``)."""
+    return aut_home() / "wt"
+
+
+def workspace_path(task_id: str) -> Path:
+    """The pinned worktree of one task: ``aut/wt/T-000123``, and nothing else.
+
+    A task id that is not ``T-<six digits>`` is refused before any path is formed: the id is the
+    only input, so a traversal (``../``), an absolute path or a second segment cannot reach the
+    filesystem (AC-E1-06: every path the workspace manager writes is under ``wt/<task>``).
+    """
+    if not isinstance(task_id, str) or TASK_ID_PATTERN.match(task_id) is None:
+        raise Refusal(
+            PROTOCOL,
+            f"task id {task_id!r} is not of the form T-000000; a worktree path is derived only from a task id",
+            detail="the workspace manager writes under aut/wt/<task> and nowhere else",
+        )
+    return worktrees_dir() / task_id
