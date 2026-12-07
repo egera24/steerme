@@ -202,6 +202,8 @@ def claim_task(
             actor="system",
             task_id=task_id,
             data_class=row["data_class"],
+            # E0 records no spend, so the remaining budget is the cap; E1 replaces this with
+            # cap - spend once a spend source exists.
             budget_remaining=str(row["cost_cap_usd"]),
         ),
         table,

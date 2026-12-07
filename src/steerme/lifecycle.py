@@ -6,11 +6,14 @@ transition that has already happened is a no-op returning the current state") an
 change and its ``task.transitioned`` event commit in one transaction"); ``design/data-model.md``
 §10 invariants 1 and 2; ``design/interfaces.md`` §1.2 (the shared error taxonomy).
 
-E0 implements the rows it uses — T-05, T-17, T-18, T-23, T-24 — and recognises the three creation
-rows (T-01, T-03, T-04) as the intake service's, not this function's. Every other row of §4 is
-**absent on purpose**: E1+ add them with the stage they need. A transition not in the implemented
-table is rejected with the shared ``conflict`` code — never a silent skip (AC-E0-14's "a state
-transition outside the table's guard is rejected").
+E0 implements the rows it uses — T-05, T-06, T-17, T-18, T-23, T-24 — and recognises the three
+creation rows (T-01, T-03, T-04) as the intake service's, not this function's. T-06's full guard
+(WIP cap, budget remaining, config valid, policy allows A2/A3) lives in ``drill.claim_task``, the
+only claim path; this function enforces the "no open approval" half. A second claim caller must
+reuse that path rather than call ``perform("T-06")`` directly (recorded in S33 as a design gap).
+Every other row of §4 is **absent on purpose**: E1+ add them with the stage they need. A transition
+not in the implemented table is rejected with the shared ``conflict`` code — never a silent skip
+(AC-E0-14's "a state transition outside the table's guard is rejected").
 """
 
 from __future__ import annotations
@@ -70,6 +73,9 @@ TRANSITIONS: dict[str, Transition] = {
         "human triage or clarification answered",
         "the missing field is now present; policy allows (policy is E0.4)",
     ),
+    # T-06 is performed by `drill.claim_task`, which owns the WIP cap, the budget and the A3
+    # policy decision before calling this function; the row's remaining guard (no open approval)
+    # is enforced below. A second claim caller must reuse that path (S33 design gap).
     "T-06": Transition(
         "T-06",
         ("queued",),
