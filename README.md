@@ -4,21 +4,26 @@ Implementation repository for the **SteerMe** — an autonomous software-enginee
 task from intake to a reviewed, mergeable change while a human keeps authority over goals, risk, money and
 irreversible actions.
 
-**Status: E0.1–E0.5 built (2026-12-06), reviewed and hardened.** The platform refuses to start on a broken configuration, a mismatched
+**Status: E0.1–E0.5 built (2026-12-06) and hardened; E1.1 — the workspace — built (2026-12-07).** The platform refuses to start on a broken configuration, a mismatched
 schema, a tampered event chain or a failed **policy self-test**; it takes a plain-language request through a
 **mechanically deterministic intake** (`READY` / `READY-BY-TRIAGE` / `ASK` / `REFUSE(code)` with the 11 coded
 refusals), writes the task and its events in one transaction, guards every state transition, exports one task's audit
 packet re-verified on read, decides action **A1 (intake), A3 (claim) and every `policy check`** through **one
 fail-closed decision point** whose ceilings are the autonomy matrix as data, records **one approval row per gate —
 bound to the evidence and the policy version, with no expiry** — and has run the **crash drill**: kill -9 mid-step,
-restart, reconcile, resume at a step boundary, and a stale fence that commits nothing. **E1 is unlocked (D-071) and not
-started; E2 and later are locked.**
+restart, reconcile, resume at a step boundary, and a stale fence that commits nothing. **E1.1** adds the workspace: a
+mirror clone per repository (`config/projects.yaml`), a **pinned worktree per task** at its base commit, **V0**
+provenance (base present, tree clean, declared toolchain resolvable) refusing `RQ-07`/`RQ-10`, the **split
+`source.diff`/`test.diff`** as content-addressed artifacts, the platform's **commit** with a machine identity and
+`Task-Id`/`Run-Id`/`Risk-Tier` trailers, and a `release` that touches only `wt/<task>`. **E1 continues (E1.2–E1.6);
+E2 and later are locked.**
 
 - Planning workspace (local, not this repo): `C:\Python Projects\AI Coding\SteerMe`
 - Reference architecture and decisions live there (`DECISIONS.md`, `design/`, `docs/`, `research/notes/`).
 - What is in this repository, and why: `docs/e0.1-startup.md` (startup), `docs/e0.2-intake-and-record.md` (intake,
   the transition guard, the audit export), `docs/e0.4-policy-approval-and-drill.md` (the policy point, the acceptance
-  record, the drill, and every implementation reading).
+  record, the drill, and every implementation reading), `docs/e1.1-workspace.md` (the mirror, the pinned worktree, V0,
+  the split diff, the platform commit and release — with the recorded demo).
 
 ## Run it
 
@@ -41,7 +46,12 @@ uv run steerme policy selftest                          # the five startup check
 uv run steerme approval request T-000001 --gate change  # one row, bound to evidence + policy_version
 uv run steerme approval check P-000001-01               # valid? (age is never a factor)
 uv run steerme drill run                                # kill -9 mid-step, restart, reconcile, fence
-uv run pytest                                              # 278 tests, behaviour against the real store
+uv run steerme workspace prepare T-000001               # mirror + pinned worktree at the task's base commit
+uv run steerme workspace verify T-000001                # V0: base present, tree clean, declared toolchain resolvable
+uv run steerme workspace diff T-000001 --verify         # split source.diff / test.diff, re-read and re-hash
+uv run steerme workspace commit T-000001 --message "…"  # the platform's commit: machine identity + three trailers
+uv run steerme workspace release T-000001               # after the task closes: delete wt/<task> and its branch
+uv run pytest                                              # 326 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:
@@ -49,12 +59,12 @@ A good start prints the versions it loaded:
 ```text
 platform     steerme 0.2.0 (python 3.14.5)
 postgres     16.16 (steerme_app@steerme, port 5433)
-config       policy_version 1241f2f6d66c1d9a (files_hash 1241f2f6d66c1d9a..., autonomy.yaml 799604453910f4e9, policy.yaml c1cfc816ea5e6736)
+config       policy_version 6fea21572ff0072b (files_hash 6fea21572ff0072b..., autonomy.yaml 799604453910f4e9, policy.yaml c1cfc816ea5e6736, projects.yaml e4adf717a481f50b)
 policy       selftest ok (5 checks; deny is the only fail-closed answer)
 schema       version 6 (6 of 6 migration(s) applied)
-chain        tip seq 34, 32 link(s) verified before start
-reconcile    2 open task(s)
-status       started (pid 12345); Ctrl+C or 'steerme stop' stops it
+chain        tip seq 172, 100 link(s) verified before start
+reconcile    12 open task(s), 3 stale approval(s) invalidated (policy_change)
+status       boot check passed (no run lock taken; the platform is not running)
 ```
 
 A bad one refuses with a named failure and exit code 3, for example:
@@ -75,20 +85,24 @@ REFUSED [policy_denied]: policy denied A6b@RSK3=L0 (ceiling L0, launch L0)
 - **No credential exists in this repository.** The listener is loopback-only and the local posture is `trust`
   (`infra/postgres/docker-compose.yml`). E7 revisits this; changing it is a decision, not a config edit.
 - The platform never writes inside the repository: runtime files live under `%USERPROFILE%\aut\`
-  (`STEERME_HOME`), content-addressed artifacts under `aut\artifacts`.
+  (`STEERME_HOME`), content-addressed artifacts under `aut\artifacts`, mirrors under `aut\repos` and pinned
+  worktrees under `aut\wt\<task>`.
 
 ## Layout
 
 ```text
 src/steerme/      cli, config loader, migration runner, event log, startup contract, artifacts,
                     taxonomy, AC grammar, intake decision, task service, transition guard, audit export,
-                    policy decision point, approval record, drill worker, secret scan
+                    policy decision point, approval record, drill worker, secret scan, workspace manager
+                    (mirror, pinned worktree, V0, split diff, platform commit, release)
 migrations/         numbered forward-only SQL (0001 the seven tables + log + permissions, immutable;
                     0002 the task id sequence and lookup index; 0003 the chain's position from the chain;
                     0004 run.harness gains the honest value 'none'; 0005 a decided approval is immutable;
                     0006 approval DELETE/TRUNCATE + invalidation finality, multi-segment event types, review store)
 config/             git-tracked configuration; `policy_version` is its hash. autonomy.yaml holds the
-                    autonomy matrix §5 ceilings, the §5.2 launch setting and the approval tiers as data
+                    autonomy matrix §5 ceilings, the §5.2 launch setting and the approval tiers as data;
+                    projects.yaml holds one repository record per repo_id (mirror, remote, visibility,
+                    delivery target, test-path globs, known-failing list)
 infra/postgres/     the dedicated store's compose file and one-time bootstrap
 tests/              behaviour tests (real database) + the intake fixture table
 tests/fixtures/     intake-requests.json — the demo table: four readiness states, every refusal code
