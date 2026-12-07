@@ -8,7 +8,9 @@
 #   mirror           the mirror clone's name under %USERPROFILE%\aut\repos\ (a relative name, so
 #                    this tracked file holds no absolute runtime path)
 #   remote           what the mirror clones and fetches from: an https URL for a public repository,
-#                    a local path for the owner's local-only work
+#                    a local path for the owner's local-only work. **The path must be exact**: on
+#                    Windows a bare "steerme" resolves to the planning workspace "SteerMe" (case is
+#                    ignored, the hyphen is not), and the wrong repository would be mirrored.
 #   visibility       public | private | local — the repository's visibility, for the record
 #   delivery_target  github_public_ruleset | local_only — data for E3. E1 delivers nothing: the
 #                    mirror's remote is used to clone and fetch, never to push
@@ -20,7 +22,7 @@ schema_version: 1
 projects:
   steerme:
     mirror: steerme.git
-    remote: "C:/Python Projects/AI Coding/steerme"
+    remote: "C:/Python Projects/AI Coding/steer-me"
     visibility: public
     delivery_target: local_only
     test_paths:
