@@ -23,11 +23,19 @@ file, never in this module: the schema below states only the **shape** and the a
 ("L0"…"L4", "none", "forbidden", "out_of_scope"), so a cell cannot be invented in code and every
 cell must be present. A mapping field is a recursive `Field` (``kind="mapping"``), so an unknown or
 missing key at any depth is still a named refusal.
+
+E1.1 adds ``projects.yaml`` — ``data-model.md`` §5's record per repository: mirror, remote,
+visibility, delivery target, test-path globs and known-failing list. Its keys are **repository ids**,
+which the schema cannot enumerate, so two shape kinds are added: ``objects`` (a mapping of names to
+objects, the name checked against a slug pattern, each object validated recursively like any other
+mapping) and ``strings`` (a list of non-empty strings, used for the globs). Both keep the loader's
+rule that an unknown key, a missing key and a wrong type are named refusals.
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,12 +59,15 @@ from .refusal import (
 
 YAML_SUFFIXES = frozenset({".yaml", ".yml"})
 
+#: A configured name (a repository id, an object key): lower case, digits and dashes, 1–40 chars.
+SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
 
 @dataclass(frozen=True)
 class Field:
     """One allowed key: its kind and, for integers, its permitted range."""
 
-    kind: str  # "int" | "str" | "bool" | "mapping"
+    kind: str  # "int" | "str" | "bool" | "mapping" | "objects" | "strings"
     required: bool = True
     minimum: int | None = None
     maximum: int | None = None
@@ -110,6 +121,25 @@ FILE_SCHEMAS: dict[str, dict[str, Field]] = {
         # data-model.md §3.6: the presentation tier is derived from the risk tier.
         "approval_tier": _mapping(
             {tier: Field("str", allowed_str=APPROVAL_TIERS) for tier in RISK_TIERS}
+        ),
+    },
+    # data-model.md §5: the repository record. The keys are repository ids, which the file
+    # enumerates; the mirror is a name under aut/repos/ (a relative name, so the tracked file holds
+    # no absolute runtime path), and the remote is where the mirror clones and fetches from.
+    "projects.yaml": {
+        "schema_version": Field("int", allowed=(1,)),
+        "projects": Field(
+            "objects",
+            fields={
+                "mirror": Field("str"),
+                "remote": Field("str"),
+                "visibility": Field("str", allowed_str=("public", "private", "local")),
+                "delivery_target": Field(
+                    "str", allowed_str=("github_public_ruleset", "local_only")
+                ),
+                "test_paths": Field("strings"),
+                "known_failing": Field("strings"),
+            },
         ),
     },
 }
@@ -222,6 +252,50 @@ def _validate(relative: str, data: Any, *, schema: dict[str, Field] | None = Non
                 schema=field.fields,
                 path=f"{path}.{name}" if path else name,
             )
+        elif field.kind == "objects":
+            # A mapping of free-form names (repository ids) to objects of a fixed shape. The name is
+            # data, so it is checked against the slug pattern; every object is validated recursively
+            # against `fields`, so an unknown or missing key inside one is still a named refusal.
+            assert field.fields is not None
+            where_objects = where
+            if not isinstance(value, dict):
+                raise Refusal(
+                    CONFIG_SCHEMA_INVALID,
+                    f"{where_objects}key '{name}' must be a mapping of names to objects, "
+                    f"got {type(value).__name__}",
+                )
+            if not value:
+                raise Refusal(
+                    CONFIG_VALUE_INVALID,
+                    f"{where_objects}key '{name}' lists no entry",
+                    detail="every key of this mapping is a record; an empty mapping is a typo, not a configuration",
+                )
+            for key, item in value.items():
+                if not isinstance(key, str) or SLUG_PATTERN.match(key) is None:
+                    raise Refusal(
+                        CONFIG_VALUE_INVALID,
+                        f"{where_objects}key '{name}': {key!r} is not a lower-case slug "
+                        "(1-40 characters: a-z, 0-9, '-')",
+                    )
+                _validate(
+                    relative,
+                    item,
+                    schema=field.fields,
+                    path=f"{path}.{name}.{key}" if path else f"{name}.{key}",
+                )
+        elif field.kind == "strings":
+            where_list = f"{where}key '{name}'"
+            if not isinstance(value, list):
+                raise Refusal(
+                    CONFIG_VALUE_INVALID,
+                    f"{where_list} must be a list of strings, got {type(value).__name__}",
+                )
+            for index, item in enumerate(value):
+                if not isinstance(item, str) or not item.strip():
+                    raise Refusal(
+                        CONFIG_VALUE_INVALID,
+                        f"{where_list}[{index}] must be a non-empty string",
+                    )
         elif field.kind == "int":
             if type(value) is not int:
                 raise Refusal(

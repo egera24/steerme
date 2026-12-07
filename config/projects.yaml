@@ -1,0 +1,36 @@
+# projects.yaml — the repository record (design/data-model.md §5; E1.1).
+#
+# One entry per repository id the platform may prepare a workspace for. The key is the `repo_id`
+# the intake request and the task row carry; a task whose repo_id has no entry is refused `RQ-07`
+# (repository not ready: no access) before any clone is attempted.
+#
+# Fields (all required; an unknown or missing key refuses start — the loader is strict):
+#   mirror           the mirror clone's name under %USERPROFILE%\aut\repos\ (a relative name, so
+#                    this tracked file holds no absolute runtime path)
+#   remote           what the mirror clones and fetches from: an https URL for a public repository,
+#                    a local path for the owner's local-only work
+#   visibility       public | private | local — the repository's visibility, for the record
+#   delivery_target  github_public_ruleset | local_only — data for E3. E1 delivers nothing: the
+#                    mirror's remote is used to clone and fetch, never to push
+#   test_paths       the globs that split a diff into test.diff and source.diff (I-4 `capture_diff`;
+#                    `*` matches across directories, and `tests/**` therefore matches `tests/a/b.py`)
+#   known_failing    tests expected to fail at the base commit, so a verification gate does not
+#                    count them against the change (E1.5 reads it; empty means the suite is green)
+schema_version: 1
+projects:
+  steerme:
+    mirror: steerme.git
+    remote: "C:/Python Projects/AI Coding/steerme"
+    visibility: public
+    delivery_target: local_only
+    test_paths:
+      - "tests/**"
+    known_failing: []
+  arrow:
+    mirror: arrow.git
+    remote: "C:/Python Projects/Arrow"
+    visibility: public
+    delivery_target: local_only
+    test_paths:
+      - "tests/**"
+    known_failing: []
