@@ -317,6 +317,11 @@ def _run_git(
             argv,
             cwd=str(cwd) if cwd is not None else None,
             input=input_text,
+            # git must never inherit the caller's stdin: a closed or exhausted pipe makes the
+            # local transport's helper process fail with "Could not read from remote repository",
+            # and an inherited terminal would let a prompt hang a headless run. `commit -F -` gets
+            # a pipe from `input=` above; everything else reads nothing.
+            stdin=subprocess.DEVNULL if input_text is None else None,
             capture_output=True,
             check=False,
             text=True,
@@ -333,17 +338,33 @@ def _run_git(
 
 
 def _git(args: list[str], *, cwd: Path | None = None, what: str, code: str = PROTOCOL) -> str:
-    """Run git and return its trimmed stdout, or refuse with the first stderr line."""
+    """Run git and return its trimmed stdout, or refuse with git's own error line."""
     stdout, stderr, returncode = _run_git(args, cwd=cwd, what=what, code=code)
     if returncode != 0:
-        first = stderr.strip().splitlines()[0] if stderr.strip() else f"exit {returncode}"
-        raise Refusal(code, f"{what} failed: {first}", detail=_detail(stderr))
+        raise Refusal(
+            code, f"{what} failed: {_error_line(stderr, returncode)}", detail=_detail(stderr)
+        )
     return stdout.strip()
 
 
+def _error_line(stderr: str, returncode: int) -> str:
+    """The line a reader needs: git's ``fatal:``/``error:`` line, else its last line.
+
+    ``git`` writes progress ("Cloning into …") to stderr too, so the **first** line is usually not
+    the failure; taking it would hide the reason behind the progress note.
+    """
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    fatal = [
+        line for line in lines if line.lower().startswith(("fatal:", "error:", "panic:"))
+    ]
+    if fatal:
+        return fatal[-1]
+    return lines[-1] if lines else f"exit {returncode}"
+
+
 def _detail(stderr: str) -> str | None:
-    lines = [line.strip() for line in stderr.strip().splitlines() if line.strip()]
-    return " / ".join(lines[1:4]) if len(lines) > 1 else None
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return " / ".join(lines[-3:]) if lines else None
 
 
 def _has_commit(mirror: Path, commit: str) -> bool:
