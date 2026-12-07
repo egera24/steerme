@@ -42,7 +42,7 @@ def test_good_config_has_a_stable_policy_version(tmp_path):
     assert first.policy_version == second.policy_version
     assert len(first.policy_version) == 16
     assert all(character in "0123456789abcdef" for character in first.policy_version)
-    assert [item.path for item in first.files] == ["autonomy.yaml", "policy.yaml", "projects.yaml"]
+    assert [item.path for item in first.files] == ["autonomy.yaml", "policy.yaml", "projects.yaml", "verification-profiles.yaml"]
 
 
 def test_comments_and_reformatting_do_not_change_policy_version(tmp_path):
@@ -189,6 +189,9 @@ def test_a_config_directory_outside_the_platform_repo_refuses(tmp_path):
     (outside / "config" / "projects.yaml").write_text(
         (CONFIG_DIR / "projects.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )
+    (outside / "config" / "verification-profiles.yaml").write_text(
+        (CONFIG_DIR / "verification-profiles.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     assert_refusal(
         CONFIG_NOT_VERSIONED,
         lambda: config.load(outside / "config", repo_root=repo),
@@ -273,7 +276,7 @@ def test_projects_yaml_repo_id_must_be_a_slug(tmp_path):
         tmp_path, GOOD, projects_text=PROJECTS.replace("  demo:", '  "Demo Repo":')
     )
     refusal = assert_refusal(CONFIG_VALUE_INVALID, lambda: load(repo))
-    assert "slug" in refusal.message
+    assert "pattern" in refusal.message
 
 
 def test_projects_yaml_test_paths_must_be_strings(tmp_path):

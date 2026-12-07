@@ -74,6 +74,10 @@ class Field:
     allowed: tuple[int, ...] | None = None
     allowed_str: tuple[str, ...] | None = None
     fields: dict[str, "Field"] | None = None
+    #: For ``objects``: the pattern a free-form key must match. The default is the slug
+    #: (repository ids, E1.1); a record set whose ids are not slugs (a profile id like ``VF-code``,
+    #: E1.5) states its own.
+    key_pattern: str | None = None
 
 
 #: The autonomy vocabulary (autonomy-gate-matrix.md §3 and §5): the five levels, and the three
@@ -139,6 +143,23 @@ FILE_SCHEMAS: dict[str, dict[str, Field]] = {
                 ),
                 "test_paths": Field("strings"),
                 "known_failing": Field("strings"),
+            },
+        ),
+    },
+    # E1.5: the verification profiles (data-model.md §5). One record per profile id; the gates this
+    # build can execute, the ones it declares and cannot, the V1 commands, how the test command is
+    # chosen, and whether D-064's red-before-fix applies.
+    "verification-profiles.yaml": {
+        "schema_version": Field("int", allowed=(1,)),
+        "profiles": Field(
+            "objects",
+            key_pattern=r"[A-Za-z][A-Za-z0-9-]{0,39}",
+            fields={
+                "gates": Field("strings"),
+                "not_run": Field("strings"),
+                "v1_commands": Field("strings"),
+                "test_command": Field("str"),
+                "requires_red_before_fix": Field("bool"),
             },
         ),
     },
@@ -271,11 +292,12 @@ def _validate(relative: str, data: Any, *, schema: dict[str, Field] | None = Non
                     detail="every key of this mapping is a record; an empty mapping is a typo, not a configuration",
                 )
             for key, item in value.items():
-                if not isinstance(key, str) or SLUG_PATTERN.match(key) is None:
+                pattern = field.key_pattern or SLUG_PATTERN.pattern
+                if not isinstance(key, str) or re.fullmatch(pattern, key) is None:
                     raise Refusal(
                         CONFIG_VALUE_INVALID,
-                        f"{where_objects}key '{name}': {key!r} is not a lower-case slug "
-                        "(1-40 characters: a-z, 0-9, '-')",
+                        f"{where_objects}key '{name}': {key!r} does not match the required pattern "
+                        f"{pattern}",
                     )
                 _validate(
                     relative,

@@ -29,7 +29,7 @@ import psycopg
 from . import approvals, artifacts, attempt, audit, claude_code, config as config_module, db, drill, paths, policy, startup, tasks
 from . import accept
 from . import migrate as migrations_module
-from . import runtime, workspace
+from . import runtime, verify, workspace
 from .intake import evaluate, parse_request
 from .refusal import (
     DATABASE_ERROR,
@@ -339,6 +339,20 @@ def cmd_task_cancel(args: argparse.Namespace) -> int:
         )
         print(f"event         seq {result.event_seq} (task.transitioned)")
         return 0
+    finally:
+        conn.close()
+
+
+def cmd_verify_run(args: argparse.Namespace) -> int:
+    """Run the slice profile's gates over the task's workspace and print the set."""
+    root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=root)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = verify.run_profile(conn, args.task_id, config=loaded, actor=args.actor)
+        conn.commit()
+        print(result.render())
+        return 0 if result.composition == "pass" else 1
     finally:
         conn.close()
 
@@ -1220,6 +1234,18 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_platform_args(ws_release)
     ws_release.add_argument("task_id")
     ws_release.set_defaults(handler=cmd_workspace_release)
+
+    verify_parser = subparsers.add_parser(
+        "verify", help="run the slice profile's gates over a task's workspace (E1.5)"
+    )
+    verify_sub = verify_parser.add_subparsers(dest="verify_command", required=True)
+    verify_run = verify_sub.add_parser(
+        "run", help="V0, V1, V4, V5, V6, D-064, V8: one evidence set, worst-of composition"
+    )
+    _add_platform_args(verify_run)
+    verify_run.add_argument("task_id")
+    verify_run.add_argument("--actor", default="system")
+    verify_run.set_defaults(handler=cmd_verify_run)
 
     attempt_parser = subparsers.add_parser(
         "attempt", help="one harness attempt under its budget: the probe, or a run (E1.2)"

@@ -1,0 +1,75 @@
+# verification-profiles.yaml — the slice profile (design/data-model.md §5; E1.5).
+#
+# The class's profile is chosen by intake (`design/task-taxonomy.md` §3.3); this file says, for each
+# profile, which gates THIS BUILD can execute, which it declares and cannot, and how.
+#
+# Fields (all required; an unknown or missing key refuses start):
+#   gates                     the gate ids this build runs for the profile
+#   not_run                   the gate ids the profile requires and this build does not have; they are
+#                             recorded as `not_run` with a reason, never dropped and never counted as pass
+#   v1_commands               the build/type/lint commands (empty = V1 is `not_applicable`)
+#   test_command              "declared" (the task's own verification command) or a literal command
+#   requires_red_before_fix   D-064 §1: a bug fix must carry a test that fails without the fix
+schema_version: 1
+profiles:
+  VF-code:
+    gates:
+      - V0
+      - V1
+      - V4
+      - V5
+      - V6
+      - D-064
+      - V8
+    not_run:
+      - V2
+      - V3
+      - V9
+      - V12-sampled
+    # The slice's V1: a byte-compile of the application package, run with the task's own interpreter.
+    # A project whose layout differs states its own command here (or leaves it empty, and V1 is then
+    # `not_applicable` — which is recorded as not_run, never as a pass).
+    v1_commands:
+      - "python -m compileall -q app"
+    test_command: declared
+    requires_red_before_fix: true
+  VF-test:
+    gates:
+      - V0
+      - V1
+      - V4
+      - V6
+      - V8
+    not_run:
+      - V8-diff-coverage
+      - assertion-count
+    v1_commands: []
+    test_command: declared
+    requires_red_before_fix: false
+  VF-doc:
+    gates:
+      - V0
+      - V1
+      - V6
+    not_run:
+      - doc-link-check
+      - V6-if-tests-touched
+    v1_commands: []
+    test_command: declared
+    requires_red_before_fix: false
+  VF-contract:
+    gates:
+      - V0
+      - V1
+      - V4
+      - V5
+      - V6
+      - D-064
+      - V8
+    not_run:
+      - V10-contract
+      - V10-migration
+      - V5-on-every-AC
+    v1_commands: []
+    test_command: declared
+    requires_red_before_fix: true

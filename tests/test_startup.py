@@ -45,7 +45,7 @@ def test_a_good_start_reports_the_versions_it_loaded(app_conn):
     assert report.config_files == tuple(
         (item.path, item.sha256[:16]) for item in loaded.files
     )
-    assert [item.path for item in loaded.files] == ["autonomy.yaml", "policy.yaml", "projects.yaml"]
+    assert [item.path for item in loaded.files] == ["autonomy.yaml", "policy.yaml", "projects.yaml", "verification-profiles.yaml"]
     assert report.selftest_ok
     assert report.selftest_checks == 5
 

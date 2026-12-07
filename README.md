@@ -57,7 +57,7 @@ uv run steerme workspace commit T-000001 --message "…"  # the platform's commi
 uv run steerme workspace release T-000001               # after the task closes: delete wt/<task> and its branch
 uv run steerme attempt probe                              # the capability profile (version + hash now, cells from EXP-001)
 uv run steerme attempt run T-000001 --driver fake --wall-s 30 --max-tokens 50000   # one attempt, no model
-uv run pytest                                              # 369 tests, behaviour against the real store
+uv run pytest                                              # 382 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:

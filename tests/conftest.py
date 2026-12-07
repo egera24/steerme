@@ -271,6 +271,7 @@ def make_config_repo(
     extra: dict[str, str] | None = None,
     autonomy_text: str | None = None,
     projects_text: str | None = None,
+    profiles_text: str | None = None,
     git: bool = True,
 ) -> Path:
     """A throwaway git repository holding a config/ directory (the loader checks tracking).
@@ -286,6 +287,7 @@ def make_config_repo(
     for name, text in (
         ("autonomy.yaml", autonomy_text),
         ("projects.yaml", projects_text),
+        ("verification-profiles.yaml", profiles_text),
     ):
         if text is None:
             source = CONFIG_DIR / name

@@ -45,6 +45,7 @@ import fnmatch
 import json
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -528,18 +529,33 @@ def _ensure_mirror(record: ProjectRecord, base_commit: str) -> Path:
             )
     else:
         mirror.parent.mkdir(parents=True, exist_ok=True)
-        _git(
-            ["clone", "--mirror", record.remote, str(mirror)],
-            what=f"the mirror clone of {record.repo_id!r} from {record.remote}",
-            code=RQ_REPOSITORY_NOT_READY,
-        )
+        source = Path(record.remote)
+        if source.is_dir():
+            # A **local** source is mirrored by copying its object database, not by asking git to
+            # clone it. `git clone` of a local path uses the local transport, which starts a helper
+            # process; on a busy Windows machine that helper intermittently fails to start and git
+            # reports the misleading "Could not read from remote repository" (observed in suite runs
+            # where the same clone succeeds from a shell). A copy cannot fail that way, and a local
+            # repository is the owner's normal case. A remote source still clones.
+            _copy_local_mirror(source, mirror)
+        else:
+            _git(
+                ["clone", "--mirror", record.remote, str(mirror)],
+                what=f"the mirror clone of {record.repo_id!r} from {record.remote}",
+                code=RQ_REPOSITORY_NOT_READY,
+            )
     if _has_commit(mirror, base_commit):
         return mirror
-    _git(
-        ["-C", str(mirror), "fetch", "--prune", "--tags", "origin"],
-        what=f"the mirror fetch of {record.repo_id!r}",
-        code=RQ_REPOSITORY_NOT_READY,
-    )
+    try:
+        _git(
+            ["-C", str(mirror), "fetch", "--prune", "--tags", "origin"],
+            what=f"the mirror fetch of {record.repo_id!r}",
+            code=RQ_REPOSITORY_NOT_READY,
+        )
+    except Refusal:
+        # The fetch is the *refresh*; its failure is not more interesting than the fact the base
+        # commit is absent, so the refusal below (which names the commit) is the one a reader gets.
+        pass
     if not _has_commit(mirror, base_commit):
         raise Refusal(
             RQ_REPOSITORY_NOT_READY,
@@ -550,6 +566,41 @@ def _ensure_mirror(record: ProjectRecord, base_commit: str) -> Path:
             ),
         )
     return mirror
+
+
+def _copy_local_mirror(source: Path, mirror: Path) -> None:
+    """Mirror a local repository by copying its object database (no transport helper).
+
+    The mirror is the same shape ``git clone --mirror`` produces (bare, ``origin`` pointing at the
+    source, every ref copied), so ``git worktree add`` and ``git fetch origin`` work on it afterwards.
+    """
+    git_dir = source / ".git"
+    if not git_dir.is_dir():
+        raise Refusal(
+            RQ_REPOSITORY_NOT_READY,
+            f"{source} is not a git checkout (no .git directory)",
+            detail=(
+                "the configured remote must be a repository or a directory inside one; on Windows a "
+                "typo in the path can silently resolve to another folder"
+            ),
+        )
+    try:
+        shutil.copytree(git_dir, mirror, symlinks=True)
+    except OSError as exc:
+        shutil.rmtree(mirror, ignore_errors=True)
+        raise Refusal(
+            RQ_REPOSITORY_NOT_READY,
+            f"cannot copy the mirror of {source} to {mirror}: {exc.strerror or exc}",
+        ) from exc
+    _git(["-C", str(mirror), "config", "core.bare", "true"], what="the mirror's bare flag")
+    _git(
+        ["-C", str(mirror), "config", "remote.origin.url", str(source)],
+        what="the mirror's origin",
+    )
+    _git(
+        ["-C", str(mirror), "config", "remote.origin.fetch", "+refs/*:refs/*"],
+        what="the mirror's fetch refspec",
+    )
 
 
 def _branch_of(mirror: Path, branch: str) -> str | None:
