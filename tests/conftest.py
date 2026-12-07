@@ -17,6 +17,7 @@ import os
 import subprocess
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
@@ -25,6 +26,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from steerme import migrate, paths
+from steerme.canonical import canonical_json_bytes
 from steerme.paths import repo_root
 
 TEST_OWNER_DSN = os.environ.get(
@@ -36,6 +38,9 @@ TEST_APP_DSN = os.environ.get(
 
 #: The tracked configuration of this repository: the tests load the matrix that ships.
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
+
+#: A 40-hex base commit for the tests that do not create a real repository.
+BASE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 def _connect(dsn: str, *, autocommit: bool = False) -> psycopg.Connection:
@@ -161,8 +166,15 @@ def seed_task(
     park_reason: str | None = None,
     risk_tier: str = "RSK1",
     task_class: str = "TC-03",
+    repo_id: str = "steerme",
+    base_commit: str = BASE_COMMIT,
+    request_payload: dict | None = None,
 ) -> None:
     """A task row and its request/acceptance artifacts, for reconcile and lifecycle tests.
+
+    ``request_payload`` writes that dict as the request artifact (the shape
+    ``intake.as_artifact`` uses: ``{"request": {...}, "untrusted": {...}}``) so a workspace test can
+    declare verification commands; without it the fixture bytes stay the drill's stable input.
 
     The task ↔ artifact cycle is written in one transaction with both foreign keys deferred
     (migration 0001); the caller commits.
@@ -180,7 +192,7 @@ def seed_task(
             data_class, delivery_target, cost_cap_usd, wall_cap_s, human_cap_min, stop_rule,
             state, park_reason, outcome, closed_at, policy_version, workflow_version, owner_id
         ) VALUES (
-            %(id)s, %(key)s, 'single', 'steerme', 'steerme', repeat('a', 40),
+            %(id)s, %(key)s, 'single', 'steerme', %(repo_id)s, %(base_commit)s,
             %(request_ref)s, %(acceptance_ref)s, %(task_class)s, 'auto', 'READY', 'S',
             %(risk_tier)s,
             'fixture task', 'internal', 'local_only', 1.0000, 600, 10, 'park at 80%%, cancel at 100%%',
@@ -191,17 +203,22 @@ def seed_task(
         {
             "id": task_id,
             "key": f"key-{task_id}",
+            "repo_id": repo_id,
+            "base_commit": base_commit,
             "state": state,
             "park_reason": park_reason,
             "outcome": "cancelled" if state == "closed" else None,
-            "closed_at": None,
+            "closed_at": datetime.now(UTC) if state == "closed" else None,
             "risk_tier": risk_tier,
             "task_class": task_class,
             "request_ref": request_ref,
             "acceptance_ref": acceptance_ref,
         },
     )
-    for artifact_id, content in ((request_ref, b"request fixture\n"), (acceptance_ref, b"acceptance fixture\n")):
+    request_content = (
+        canonical_json_bytes(request_payload) if request_payload is not None else b"request fixture\n"
+    )
+    for artifact_id, content in ((request_ref, request_content), (acceptance_ref, b"acceptance fixture\n")):
         uri = f"artifacts/aa/{artifact_id}"
         path = paths.aut_home() / uri
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,21 +270,27 @@ def make_config_repo(
     tracked: bool = True,
     extra: dict[str, str] | None = None,
     autonomy_text: str | None = None,
+    projects_text: str | None = None,
     git: bool = True,
 ) -> Path:
     """A throwaway git repository holding a config/ directory (the loader checks tracking).
 
-    ``autonomy.yaml`` is required from E0.4 on (the matrix as data). Unless a test supplies its own
-    text, the repository's real file is written, so the tests exercise the matrix that ships.
+    ``autonomy.yaml`` is required from E0.4 on (the matrix as data) and ``projects.yaml`` from E1.1
+    (the repository record). Unless a test supplies its own text, the repository's real files are
+    written, so the tests exercise the configuration that ships.
     """
     repo = root / "repo"
     config_dir = repo / "config"
     config_dir.mkdir(parents=True)
     (config_dir / "policy.yaml").write_text(policy_text, encoding="utf-8")
-    matrix = autonomy_text if autonomy_text is not None else CONFIG_DIR / "autonomy.yaml"
-    if isinstance(matrix, Path):
-        matrix = matrix.read_text(encoding="utf-8")
-    (config_dir / "autonomy.yaml").write_text(matrix, encoding="utf-8")
+    for name, text in (
+        ("autonomy.yaml", autonomy_text),
+        ("projects.yaml", projects_text),
+    ):
+        if text is None:
+            source = CONFIG_DIR / name
+            text = source.read_text(encoding="utf-8")
+        (config_dir / name).write_text(text, encoding="utf-8")
     for name, text in (extra or {}).items():
         (config_dir / name).write_text(text, encoding="utf-8")
     if git:
@@ -278,8 +301,6 @@ def make_config_repo(
             )
     return repo
 
-
-BASE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 FIXTURE_FILE = Path(__file__).parent / "fixtures" / "intake-requests.json"
 

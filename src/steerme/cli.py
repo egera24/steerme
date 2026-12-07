@@ -14,6 +14,7 @@ property of the console too.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -21,11 +22,13 @@ import time
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Callable
 
 import psycopg
 
-from . import approvals, audit, config as config_module, db, drill, paths, policy, startup, tasks
+from . import approvals, artifacts, audit, config as config_module, db, drill, paths, policy, startup, tasks
 from . import migrate as migrations_module
+from . import workspace
 from .intake import evaluate, parse_request
 from .refusal import (
     DATABASE_ERROR,
@@ -392,6 +395,138 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
 
 def _policy_table(config_dir: Path, root: Path) -> policy.PolicyTable:
     return policy.PolicyTable.from_config(config_module.load(config_dir, repo_root=root))
+
+
+# ---------------------------------------------------------------------------
+# The workspace (E1.1): prepare / verify / diff / commit / release
+# ---------------------------------------------------------------------------
+
+
+def _platform_config(args: argparse.Namespace) -> config_module.Config:
+    root, config_dir, _migrations = _resolve_paths(args)
+    return config_module.load(config_dir, repo_root=root)
+
+
+def _commit_on_refusal(conn: psycopg.Connection, action: Callable[[], object]) -> None:
+    """Run one workspace action; keep the records it wrote even when it refuses.
+
+    A V0 refusal writes the coded refusal (``intake.refused`` + its evidence artifact) **inside the
+    caller's transaction**. Rolling that back would lose the record the brief's AC-E1-05 requires, so
+    the console commits it before exiting 3 — and rolls back only when the transaction itself is
+    unusable.
+    """
+    try:
+        action()
+        conn.commit()
+    except Refusal:
+        try:
+            conn.commit()
+        except psycopg.Error:
+            conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def cmd_workspace_prepare(args: argparse.Namespace) -> int:
+    loaded = _platform_config(args)
+    conn = db.connect(db.app_dsn())
+    result: list[workspace.PrepareResult] = []
+    try:
+        _commit_on_refusal(
+            conn,
+            lambda: result.append(
+                workspace.prepare(conn, args.task_id, config=loaded, actor=args.actor)
+            ),
+        )
+        print(result[0].render())
+        print()
+        print(result[0].provenance.render())
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_workspace_verify(args: argparse.Namespace) -> int:
+    conn = db.connect(db.app_dsn())
+    result: list[workspace.Provenance] = []
+    try:
+        _commit_on_refusal(conn, lambda: result.append(workspace.verify(conn, args.task_id)))
+        print(result[0].render())
+        print("V0            ok (base present, tree clean, toolchain present)")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_workspace_diff(args: argparse.Namespace) -> int:
+    loaded = _platform_config(args)
+    conn = db.connect(db.app_dsn())
+    result: list[workspace.DiffSet] = []
+    try:
+        _commit_on_refusal(
+            conn,
+            lambda: result.append(workspace.capture_diff(conn, args.task_id, config=loaded)),
+        )
+    finally:
+        conn.close()
+    diff = result[0]
+    print(diff.render())
+    if args.verify:
+        conn = db.connect(db.app_dsn())
+        try:
+            for label, ref, expected in (
+                ("source.diff", diff.source_ref, diff.source_sha256),
+                ("test.diff", diff.test_ref, diff.test_sha256),
+            ):
+                content = artifacts.read(conn, ref)
+                actual = hashlib.sha256(content).hexdigest()
+                if actual != expected:
+                    raise Refusal(
+                        "ARTIFACT_INVALID",
+                        f"{label} ({ref}) re-read hashes to {actual[:16]}… but {expected[:16]}… was recorded",
+                    )
+                print(f"verify        {label} {ref} re-read {len(content)} byte(s), sha256 ok")
+        finally:
+            conn.close()
+    return 0
+
+
+def cmd_workspace_commit(args: argparse.Namespace) -> int:
+    conn = db.connect(db.app_dsn())
+    result: list[workspace.CommitRef] = []
+    try:
+        _commit_on_refusal(
+            conn,
+            lambda: result.append(
+                workspace.commit(
+                    conn,
+                    args.task_id,
+                    message=args.message,
+                    message_ref=args.message_ref,
+                )
+            ),
+        )
+    finally:
+        conn.close()
+    print(result[0].render())
+    print("verify        read back: the author is the machine identity and all three trailers parsed")
+    return 0
+
+
+def cmd_workspace_release(args: argparse.Namespace) -> int:
+    loaded = _platform_config(args)
+    conn = db.connect(db.app_dsn())
+    result: list[workspace.ReleaseReport] = []
+    try:
+        _commit_on_refusal(
+            conn, lambda: result.append(workspace.release(conn, args.task_id, config=loaded))
+        )
+    finally:
+        conn.close()
+    print(result[0].render())
+    return 0
 
 
 def cmd_policy_check(args: argparse.Namespace) -> int:
@@ -832,6 +967,45 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--hold-seconds", type=float, default=8.0)
     run.add_argument("--timeout", type=float, default=120.0)
     run.set_defaults(handler=cmd_drill_run)
+
+    workspace_parser = subparsers.add_parser(
+        "workspace", help="the pinned worktree: prepare, verify (V0), diff, commit, release (E1.1)"
+    )
+    workspace_sub = workspace_parser.add_subparsers(dest="workspace_command", required=True)
+    ws_prepare = workspace_sub.add_parser(
+        "prepare", help="mirror clone + pinned worktree at the task's base commit (idempotent)"
+    )
+    _add_platform_args(ws_prepare)
+    ws_prepare.add_argument("task_id")
+    ws_prepare.add_argument("--actor", default="system")
+    ws_prepare.set_defaults(handler=cmd_workspace_prepare)
+    ws_verify = workspace_sub.add_parser(
+        "verify", help="V0: base commit present, tree clean, declared toolchain resolvable"
+    )
+    ws_verify.add_argument("task_id")
+    ws_verify.set_defaults(handler=cmd_workspace_verify)
+    ws_diff = workspace_sub.add_parser(
+        "diff", help="capture and split source.diff / test.diff as content-addressed artifacts"
+    )
+    _add_platform_args(ws_diff)
+    ws_diff.add_argument("task_id")
+    ws_diff.add_argument(
+        "--verify", action="store_true", help="re-read both artifacts and compare their recorded sha256"
+    )
+    ws_diff.set_defaults(handler=cmd_workspace_diff)
+    ws_commit = workspace_sub.add_parser(
+        "commit", help="the platform's commit: machine identity + Task-Id/Run-Id/Risk-Tier trailers"
+    )
+    ws_commit.add_argument("task_id")
+    ws_commit.add_argument("--message", default=None, help="the commit message (registered as an artifact)")
+    ws_commit.add_argument("--message-ref", default=None, help="an existing artifact to use as the message")
+    ws_commit.set_defaults(handler=cmd_workspace_commit)
+    ws_release = workspace_sub.add_parser(
+        "release", help="delete the worktree and its branch, after the task is closed"
+    )
+    _add_platform_args(ws_release)
+    ws_release.add_argument("task_id")
+    ws_release.set_defaults(handler=cmd_workspace_release)
 
     return parser
 

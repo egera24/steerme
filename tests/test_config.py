@@ -42,7 +42,7 @@ def test_good_config_has_a_stable_policy_version(tmp_path):
     assert first.policy_version == second.policy_version
     assert len(first.policy_version) == 16
     assert all(character in "0123456789abcdef" for character in first.policy_version)
-    assert [item.path for item in first.files] == ["autonomy.yaml", "policy.yaml"]
+    assert [item.path for item in first.files] == ["autonomy.yaml", "policy.yaml", "projects.yaml"]
 
 
 def test_comments_and_reformatting_do_not_change_policy_version(tmp_path):
@@ -186,6 +186,9 @@ def test_a_config_directory_outside_the_platform_repo_refuses(tmp_path):
     (outside / "config" / "autonomy.yaml").write_text(
         (CONFIG_DIR / "autonomy.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )
+    (outside / "config" / "projects.yaml").write_text(
+        (CONFIG_DIR / "projects.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     assert_refusal(
         CONFIG_NOT_VERSIONED,
         lambda: config.load(outside / "config", repo_root=repo),
@@ -218,3 +221,78 @@ def test_empty_document_refuses(tmp_path):
 def test_floats_have_no_canonical_form(tmp_path):
     repo = make_config_repo(tmp_path, "schema_version: 1\nmax_concurrent_tasks: 1.0\n")
     assert_refusal(CONFIG_VALUE_INVALID, lambda: load(repo))
+
+
+# --- projects.yaml (E1.1): a strict record per repository id -------------------------------
+
+PROJECTS = """
+schema_version: 1
+projects:
+  demo:
+    mirror: demo.git
+    remote: "C:/code/demo"
+    visibility: public
+    delivery_target: local_only
+    test_paths:
+      - "tests/**"
+    known_failing: []
+"""
+
+
+def test_projects_yaml_is_required(tmp_path):
+    repo = make_config_repo(tmp_path, GOOD)
+    (repo / "config" / "projects.yaml").unlink()
+    refusal = assert_refusal(CONFIG_FILE_MISSING, lambda: load(repo))
+    assert "projects.yaml" in refusal.message
+
+
+def test_projects_yaml_unknown_key_refuses(tmp_path):
+    repo = make_config_repo(tmp_path, GOOD, projects_text=PROJECTS + "    delivery_stage: pr\n")
+    refusal = assert_refusal(CONFIG_KEY_UNKNOWN, lambda: load(repo))
+    assert "projects.yaml" in refusal.message
+    assert "delivery_stage" in refusal.message
+
+
+def test_projects_yaml_missing_key_refuses(tmp_path):
+    broken = PROJECTS.replace('    visibility: public\n', "")
+    repo = make_config_repo(tmp_path, GOOD, projects_text=broken)
+    refusal = assert_refusal(CONFIG_KEY_MISSING, lambda: load(repo))
+    assert "visibility" in refusal.message
+
+
+def test_projects_yaml_value_vocabulary_is_checked(tmp_path):
+    repo = make_config_repo(
+        tmp_path, GOOD, projects_text=PROJECTS.replace("visibility: public", "visibility: secret")
+    )
+    refusal = assert_refusal(CONFIG_VALUE_INVALID, lambda: load(repo))
+    assert "visibility" in refusal.message
+
+
+def test_projects_yaml_repo_id_must_be_a_slug(tmp_path):
+    repo = make_config_repo(
+        tmp_path, GOOD, projects_text=PROJECTS.replace("  demo:", '  "Demo Repo":')
+    )
+    refusal = assert_refusal(CONFIG_VALUE_INVALID, lambda: load(repo))
+    assert "slug" in refusal.message
+
+
+def test_projects_yaml_test_paths_must_be_strings(tmp_path):
+    repo = make_config_repo(
+        tmp_path, GOOD, projects_text=PROJECTS.replace('      - "tests/**"\n', "      - 7\n")
+    )
+    refusal = assert_refusal(CONFIG_VALUE_INVALID, lambda: load(repo))
+    assert "test_paths" in refusal.message
+
+
+def test_projects_yaml_must_not_be_empty(tmp_path):
+    repo = make_config_repo(tmp_path, GOOD, projects_text="schema_version: 1\nprojects: {}\n")
+    refusal = assert_refusal(CONFIG_VALUE_INVALID, lambda: load(repo))
+    assert "no entry" in refusal.message
+
+
+def test_projects_yaml_changes_policy_version(tmp_path):
+    one = make_config_repo(tmp_path / "a", GOOD)
+    two = make_config_repo(
+        tmp_path / "b", GOOD, projects_text=PROJECTS.replace("C:/code/demo", "C:/code/other")
+    )
+    assert load(one).policy_version != load(two).policy_version
