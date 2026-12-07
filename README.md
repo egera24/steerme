@@ -23,7 +23,9 @@ E2 and later are locked.**
 - What is in this repository, and why: `docs/e0.1-startup.md` (startup), `docs/e0.2-intake-and-record.md` (intake,
   the transition guard, the audit export), `docs/e0.4-policy-approval-and-drill.md` (the policy point, the acceptance
   record, the drill, and every implementation reading), `docs/e1.1-workspace.md` (the mirror, the pinned worktree, V0,
-  the split diff, the platform commit and release — with the recorded demo).
+  the split diff, the platform commit and release — with the recorded demo), `docs/e1.2-adapter.md` (the harness contract, one attempt's stops and record, the
+  ledger row, the Claude Code adapter), `docs/e1-closing-row.md` (T-29: an accepted change closes completed, no
+  delivery).
 
 ## Run it
 
@@ -40,6 +42,7 @@ uv run steerme intake file --file tests/fixtures/intake-requests.json   # the fi
 uv run steerme task list                                # query
 uv run steerme task park T-000001 --reason approval --note "waiting for the change gate"
 uv run steerme task cancel T-000001 --note "owner cancelled"
+uv run steerme task accept T-000001 --approval P-000001-01 --reason "accepted"   # T-29 (D-076): closes completed, no delivery
 uv run steerme audit export T-000001                    # one task's packet, re-verified on read
 uv run steerme policy check --action A6b --effect-tier RSK3   # one fail-closed decision (deny -> exit 3)
 uv run steerme policy selftest                          # the five startup checks
@@ -53,7 +56,7 @@ uv run steerme workspace commit T-000001 --message "…"  # the platform's commi
 uv run steerme workspace release T-000001               # after the task closes: delete wt/<task> and its branch
 uv run steerme attempt probe                              # the capability profile (version + hash now, cells from EXP-001)
 uv run steerme attempt run T-000001 --driver fake --wall-s 30 --max-tokens 50000   # one attempt, no model
-uv run pytest                                              # 348 tests, behaviour against the real store
+uv run pytest                                              # 357 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:

@@ -27,6 +27,7 @@ from typing import Callable
 import psycopg
 
 from . import approvals, artifacts, attempt, audit, claude_code, config as config_module, db, drill, paths, policy, startup, tasks
+from . import accept
 from . import migrate as migrations_module
 from . import runtime, workspace
 from .intake import evaluate, parse_request
@@ -337,6 +338,32 @@ def cmd_task_cancel(args: argparse.Namespace) -> int:
             f" ({result.outcome}); worktree {args.worktree}"
         )
         print(f"event         seq {result.event_seq} (task.transitioned)")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_task_accept(args: argparse.Namespace) -> int:
+    """T-29 (D-076): the owner accepts the change; the task closes completed with no delivery."""
+    root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=root)
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = accept.accept_change(
+            conn,
+            args.task_id,
+            approval_id=args.approval,
+            table=table,
+            actor=args.actor,
+            reason=args.reason,
+        )
+        conn.commit()
+        print(f"task          {result.task_id}  {result.from_state} -> {result.to_state} ({result.outcome})")
+        print(f"transition    T-29  approval {result.approval_id}")
+        print(f"evidence      {result.evidence_hash[:16]}…  policy {result.policy_version}")
+        print(f"event         seq {result.event_seq} (human.steering)")
+        print("delivery      nothing was delivered: E1 closes at the owner's acceptance (E3 owns delivery)")
         return 0
     finally:
         conn.close()
@@ -1005,6 +1032,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--worktree", default="none", help="the worktree action recorded in the event (E0 creates none)"
     )
     cancel.set_defaults(handler=cmd_task_cancel)
+
+    accepted = task_sub.add_parser(
+        "accept", help="T-29: the owner accepts the change; the task closes completed (no delivery)"
+    )
+    _add_platform_args(accepted)
+    accepted.add_argument("task_id")
+    accepted.add_argument("--approval", required=True, help="the decided `change` approval this acts on")
+    accepted.add_argument("--reason", required=True, help="the owner's one line")
+    accepted.add_argument("--actor", default="human:owner")
+    accepted.set_defaults(handler=cmd_task_accept)
 
     retier = task_sub.add_parser("retier", help="raise a task's risk tier at a fail-up checkpoint")
     retier.add_argument("task_id")

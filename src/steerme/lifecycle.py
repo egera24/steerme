@@ -115,6 +115,20 @@ TRANSITIONS: dict[str, Transition] = {
         "a coded refusal (RQ-xx/ESC-xx) exists",
         outcome="refused",
     ),
+    # T-29 is E1's dated correction (D-076, owner-enacted 2026-12-07): the design had no row for
+    # "the owner accepts the change and nothing is delivered in this phase", because completed was
+    # reachable only through T-14 (delivering). The structural half of the guard lives here (a
+    # recorded `change` approve for this task must exist); the validity half — approval.check() and
+    # an empty required-effect set — lives in `accept.accept_change`, the caller that knows the task,
+    # the same split T-06 uses (drill.claim_task).
+    "T-29": Transition(
+        "T-29",
+        ("parked",),
+        "closed",
+        "the owner accepts the change (E1: no delivery is in scope)",
+        "a valid change approval; no delivery in scope; no effect in flight",
+        outcome="completed",
+    ),
 }
 
 #: The creation rows §4 names and this build writes from `tasks` (never through `perform`).
@@ -151,7 +165,7 @@ def transition_row(transition_id: str) -> Transition:
         raise Refusal(
             CONFLICT,
             f"{transition_id} is not a transition of this build's state machine "
-            "(state-machine.md §4 names it, E0 implements T-05, T-17, T-18, T-23, T-24)",
+            "(state-machine.md §4 names it; this build implements T-05, T-06, T-17, T-18, T-23, T-24, T-29)",
         )
     return entry
 
@@ -294,6 +308,23 @@ def perform(
             raise Refusal(
                 CONFLICT,
                 f"T-24 needs a recorded refusal {code} for task {task_id}; none is in the log",
+            )
+    if transition_id == "T-29":
+        if row["park_reason"] != "approval":
+            raise Refusal(
+                CONFLICT,
+                f"T-29 accepts a change held at the change gate, not a task parked for {row['park_reason']!r}",
+            )
+        recorded = conn.execute(
+            "SELECT id FROM approval WHERE task_id = %s AND gate = 'change' AND decision = 'approve' "
+            "ORDER BY decided_at DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if recorded is None:
+            raise Refusal(
+                CONFLICT,
+                f"T-29 needs a recorded `change` approve for task {task_id}; none is in the store "
+                "(the owner's acceptance is what completes the change)",
             )
 
     conn.execute(
