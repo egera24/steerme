@@ -4,7 +4,7 @@ Implementation repository for the **SteerMe** — an autonomous software-enginee
 task from intake to a reviewed, mergeable change while a human keeps authority over goals, risk, money and
 irreversible actions.
 
-**Status: E0.1–E0.5 built (2026-12-06) and hardened; E1.1 — the workspace — built (2026-12-07).** The platform refuses to start on a broken configuration, a mismatched
+**Status: E0.1–E0.5 built (2026-12-06) and hardened; E1.1 — the workspace — built (2026-12-07); E1.6 — report and accept — built (2026-12-08).** The platform refuses to start on a broken configuration, a mismatched
 schema, a tampered event chain or a failed **policy self-test**; it takes a plain-language request through a
 **mechanically deterministic intake** (`READY` / `READY-BY-TRIAGE` / `ASK` / `REFUSE(code)` with the 11 coded
 refusals), writes the task and its events in one transaction, guards every state transition, exports one task's audit
@@ -15,8 +15,7 @@ restart, reconcile, resume at a step boundary, and a stale fence that commits no
 mirror clone per repository (`config/projects.yaml`), a **pinned worktree per task** at its base commit, **V0**
 provenance (base present, tree clean, declared toolchain resolvable) refusing `RQ-07`/`RQ-10`, the **split
 `source.diff`/`test.diff`** as content-addressed artifacts, the platform's **commit** with a machine identity and
-`Task-Id`/`Run-Id`/`Risk-Tier` trailers, and a `release` that touches only `wt/<task>`. **E1.2** adds the adapter: the I-1 contract and its `fake` conformance harness, the Claude Code adapter (probe from the installed binary + EXP-001's provisional cells, `--settings`, `stream-json`), and **one attempt under its budget** — the wall clock, `max_turns` and the cumulative-token stop enforced by the platform, a console break then a **process-tree kill**, an `AttemptRecord` artifact, and one `lane.turn` ledger row per model response (**no live attempt yet**: it waits for the 2026-12-09 sign-in renewal). **The first real change has now run** against Arrow (2026-12-07, `docs/e1-first-live-change.md`): three attempts, the source and test change verified by hand (20 passed; the three new tests fail at the base commit), ~$0.40 list-cost, metered $0.00. **E1 continues (E1.5–E1.6);
-E2 and later are locked.**
+`Task-Id`/`Run-Id`/`Risk-Tier` trailers, and a `release` that touches only `wt/<task>`. **E1.2** adds the adapter: the I-1 contract and its `fake` conformance harness, the Claude Code adapter (probe from the installed binary + EXP-001's provisional cells, `--settings`, `stream-json`), and **one attempt under its budget** — the wall clock, `max_turns` and the cumulative-token stop enforced by the platform, a console break then a **process-tree kill**, an `AttemptRecord` artifact, and one `lane.turn` ledger row per model response. **The first real change has run** against Arrow (2026-12-07, `docs/e1-first-live-change.md`): three attempts, the source and test change verified by hand (20 passed; the three new tests fail at the base commit), ~$0.40 list-cost, metered $0.00. **E1.5** adds the verification ladder (V0/V1/V4/V5/V6/D-064/V8, worst-of, `not_run` with a reason; `T-000025` composes PASS). **E1.6** adds the report stage: a **blind REV1 review** with AM-003 §5's provenance rule (a live pass on `T-000025`: $0.0905 list-cost, three advisory findings, verdict approve), the **owner-view packet** that fits one screen with the **acceptance script generated from the AC bindings**, the resumable `T-09 → T-10 → (REV1) → packet → T-21` walk, accept/reject/request-change with the worktree rollback, and AM-002's `view`/`review_ref` with the block-override refusal. **E1 continues (E1.3, E1.4 and the real changes remain); E2 and later are locked.**
 
 - Planning workspace (local, not this repo): `C:\Python Projects\AI Coding\SteerMe`
 - Reference architecture and decisions live there (`DECISIONS.md`, `design/`, `docs/`, `research/notes/`).
@@ -26,7 +25,8 @@ E2 and later are locked.**
   the split diff, the platform commit and release — with the recorded demo), `docs/e1.2-adapter.md` (the harness contract, one attempt's stops and record, the
   ledger row, the Claude Code adapter), `docs/e1-closing-row.md` (T-29: an accepted change closes completed, no
   delivery), `docs/e1-first-live-change.md` (the first real model run: four defects, the red-before-fix evidence,
-  the spend).
+  the spend), `docs/e1.6-report-and-accept.md` (the review record, the packet, the generated acceptance script, the
+  three decisions, the carries, and the gate's live run).
 
 ## Run it
 

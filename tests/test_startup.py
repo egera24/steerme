@@ -39,7 +39,7 @@ def test_a_good_start_reports_the_versions_it_loaded(app_conn):
     assert report.platform_version == "0.2.0"
     assert report.python_version.startswith("3.1")
     assert report.postgres.major == 16
-    assert report.schema.version == 7
+    assert report.schema.version == 8
     assert report.chain.tip_seq == 1
     assert report.policy_version == loaded.policy_version
     assert report.config_files == tuple(
@@ -53,7 +53,7 @@ def test_a_good_start_reports_the_versions_it_loaded(app_conn):
     assert [row["type"] for row in rows] == ["config.loaded"]
     assert rows[0]["actor"] == "system"
     assert rows[0]["payload"]["policy_version"] == report.policy_version
-    assert rows[0]["payload"]["schema_version"] == 7
+    assert rows[0]["payload"]["schema_version"] == 8
     eventlog.verify_tail(app_conn)
 
 

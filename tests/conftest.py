@@ -111,7 +111,7 @@ def migrations() -> tuple[migrate.Migration, ...]:
 @pytest.fixture()
 def migrated(owner_conn: psycopg.Connection, migrations: tuple[migrate.Migration, ...]):
     applied = migrate.apply(owner_conn, migrations)
-    assert [item.version for item in applied] == [1, 2, 3, 4, 5, 6, 7]
+    assert [item.version for item in applied] == [1, 2, 3, 4, 5, 6, 7, 8]
     owner_conn.commit()
     return owner_conn
 
@@ -169,6 +169,7 @@ def seed_task(
     repo_id: str = "steerme",
     base_commit: str = BASE_COMMIT,
     request_payload: dict | None = None,
+    acceptance_payload: dict | None = None,
 ) -> None:
     """A task row and its request/acceptance artifacts, for reconcile and lifecycle tests.
 
@@ -218,7 +219,12 @@ def seed_task(
     request_content = (
         canonical_json_bytes(request_payload) if request_payload is not None else b"request fixture\n"
     )
-    for artifact_id, content in ((request_ref, request_content), (acceptance_ref, b"acceptance fixture\n")):
+    acceptance_content = (
+        canonical_json_bytes(acceptance_payload)
+        if acceptance_payload is not None
+        else b"acceptance fixture\n"
+    )
+    for artifact_id, content in ((request_ref, request_content), (acceptance_ref, acceptance_content)):
         uri = f"artifacts/aa/{artifact_id}"
         path = paths.aut_home() / uri
         path.parent.mkdir(parents=True, exist_ok=True)

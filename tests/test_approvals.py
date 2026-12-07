@@ -90,8 +90,14 @@ def test_a_request_binds_evidence_and_policy_and_derives_the_tier(app_conn, tabl
     packet = app_conn.execute(
         "SELECT kind, sha256 FROM artifact WHERE id = %s", (row["packet_ref"],)
     ).fetchone()
-    assert packet["kind"] == "audit_export"
-    audit.verify(app_conn, row["packet_ref"])
+    # E1.6: the gate's packet is the oversight packet (AM-001 §3, rendered for the owner view); the
+    # full record export is still written and linked by the request event, and it re-verifies.
+    assert packet["kind"] == "packet"
+    from steerme import packet as packet_module
+
+    page = packet_module.read(app_conn, row["packet_ref"])
+    assert "owner view" in page
+    assert "ACCEPTANCE SCRIPT" in page
 
     event = app_conn.execute(
         "SELECT actor, payload FROM event WHERE type = 'approval.requested'"
@@ -99,6 +105,12 @@ def test_a_request_binds_evidence_and_policy_and_derives_the_tier(app_conn, tabl
     assert event["payload"]["approval_id"] == requested.approval_id
     assert event["payload"]["evidence_hash"] == row["evidence_hash"]
     assert event["payload"]["policy_version"] == table.policy_version
+    assert event["payload"]["packet_view"] == "owner"
+    exported = event["payload"]["audit_export_ref"]
+    assert app_conn.execute(
+        "SELECT kind FROM artifact WHERE id = %s", (exported,)
+    ).fetchone()["kind"] == "audit_export"
+    audit.verify(app_conn, exported)
 
 
 def test_the_presentation_tier_follows_the_risk_tier(app_conn, owner_conn, table, aut_home):

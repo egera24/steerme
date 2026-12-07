@@ -52,8 +52,8 @@ def test_first_migration_creates_the_seven_tables_and_the_log(migrated, owner_co
 
 def test_the_schema_version_is_current(migrated, owner_conn, migrations):
     state = migrate.status(owner_conn, migrations)
-    assert state.current_version == 7
-    assert state.expected_version == 7
+    assert state.current_version == 8
+    assert state.expected_version == 8
     assert state.pending == ()
     assert state.unexpected == ()
     assert state.checksum_mismatches == ()
@@ -63,7 +63,7 @@ def test_replay_is_idempotent(migrated, owner_conn, migrations):
     applied_again = migrate.apply(owner_conn, migrations)
     assert applied_again == ()
     count = owner_conn.execute("SELECT count(*) AS n FROM schema_migration").fetchone()["n"]
-    assert count == 7
+    assert count == 8
 
 
 def test_an_edited_migration_refuses(migrated, owner_conn, tmp_path: Path):
@@ -95,20 +95,20 @@ def test_unknown_applied_version_refuses(migrated, owner_conn, migrations):
 def test_pending_migration_is_reported_and_then_applied(migrated, owner_conn, tmp_path: Path):
     copy = tmp_path / "migrations"
     shutil.copytree(repo_root() / "migrations", copy)
-    (copy / "0008_noop.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    (copy / "0009_noop.sql").write_text("SELECT 1;\n", encoding="utf-8")
     with_two = migrate.discover(copy)
 
     state = migrate.status(owner_conn, with_two)
-    assert [item.version for item in state.pending] == [8]
-    assert state.expected_version == 8
+    assert [item.version for item in state.pending] == [9]
+    assert state.expected_version == 9
     refusal = assert_refusal(
         SCHEMA_VERSION_MISMATCH, lambda: migrate.ensure_current(owner_conn, with_two)
     )
     assert "not applied" in refusal.message
 
     applied = migrate.apply(owner_conn, with_two)
-    assert [item.version for item in applied] == [8]
-    assert migrate.status(owner_conn, with_two).current_version == 8
+    assert [item.version for item in applied] == [9]
+    assert migrate.status(owner_conn, with_two).current_version == 9
 
 
 def test_an_empty_migrations_directory_refuses(tmp_path: Path):

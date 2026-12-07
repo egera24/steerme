@@ -27,7 +27,7 @@ from typing import Callable
 import psycopg
 
 from . import approvals, artifacts, attempt, audit, claude_code, config as config_module, db, drill, paths, policy, startup, tasks
-from . import accept
+from . import accept, decline, packet, report, review
 from . import migrate as migrations_module
 from . import runtime, verify, workspace
 from .intake import evaluate, parse_request
@@ -379,6 +379,166 @@ def cmd_task_accept(args: argparse.Namespace) -> int:
         print(f"event         seq {result.event_seq} (human.steering)")
         print("delivery      nothing was delivered: E1 closes at the owner's acceptance (E3 owns delivery)")
         return 0
+    finally:
+        conn.close()
+
+
+def cmd_task_report(args: argparse.Namespace) -> int:
+    """E1.6: walk the change to the change gate — capture, T-09, T-10, packet, T-21, the approval."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = report.report_change(
+            conn,
+            args.task_id,
+            config=loaded,
+            table=table,
+            view=args.view,
+            actor=args.actor,
+            requested_by=args.requested_by,
+        )
+        conn.commit()
+        print(result.render())
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def cmd_review_run(args: argparse.Namespace) -> int:
+    """E1.6: one blind REV1 review of the task's change — a fresh context, no author narrative."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    conn = db.connect(db.app_dsn())
+    try:
+        if args.driver == "fake":
+            def make_runtime(_prompt: str) -> runtime.CodingRuntime:
+                return _fake_runtime(args.fake, args.task_id)
+        else:
+            if not args.settings:
+                raise Refusal(
+                    PROTOCOL,
+                    "a claude-code review needs --settings: the reviewer's tool manifest is the control "
+                    "that keeps it read-only (EXP-001's Gate A)",
+                )
+            settings = Path(args.settings)
+
+            def make_runtime(prompt: str) -> runtime.CodingRuntime:
+                return claude_code.ClaudeCodeRuntime(settings_path=settings, prompt=prompt)
+
+        budget = None
+        if args.wall_s or args.max_tokens:
+            budget = runtime.Budget(
+                wall_s=args.wall_s or review.REVIEW_BUDGET["wall_s"],
+                max_cumulative_tokens=args.max_tokens or review.REVIEW_BUDGET["max_cumulative_tokens"],
+                max_turns=review.REVIEW_BUDGET["max_turns"],
+                max_resident_tokens=review.REVIEW_BUDGET["max_resident_tokens"],
+                no_progress_turns=review.REVIEW_BUDGET["no_progress_turns"],
+            )
+        run = review.run_review(
+            conn,
+            args.task_id,
+            config=loaded,
+            make_runtime=make_runtime,
+            model_alias=args.model,
+            lane_id=args.lane,
+            worker_id=args.worker_id,
+            budget=budget,
+            lease_seconds=args.lease_seconds,
+        )
+        conn.commit()
+        print(run.record.render())
+        print(f"conclusion    {run.conclusion}")
+        print(
+            f"attempt       {run.attempt.attempt_id}  wall {run.attempt.wall_used_s:.1f}s"
+            f"/{run.attempt.wall_cap_s:.0f}s  turns {run.attempt.turns}  "
+            f"cost {run.attempt.cost_usd_total} USD ({run.attempt.cost_coverage})"
+        )
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def cmd_packet_show(args: argparse.Namespace) -> int:
+    """Render the packet for a view without opening anything (one screen, by contract)."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    conn = db.connect(db.app_dsn())
+    try:
+        built = packet.build(
+            conn, args.task_id, view=args.view, gate=args.gate, config=loaded
+        )
+        print(built.rendered)
+        budget = built.fits
+        print(
+            f"\nrender        {budget['lines']} lines × {budget['columns']} columns  "
+            f"{'fits one screen' if budget['fits'] else 'OVER BUDGET'} "
+            f"(budget {budget['budget_lines']} × {budget['budget_columns']})"
+        )
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_packet_read(args: argparse.Namespace) -> int:
+    """Print a recorded packet exactly as the owner saw it (the bytes are the record)."""
+    conn = db.connect(db.app_dsn())
+    try:
+        print(packet.read(conn, args.packet_ref), end="")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_task_reject(args: argparse.Namespace) -> int:
+    """T-18: the owner rejects the change; the worktree is deleted (the rollback path)."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = decline.reject_change(
+            conn,
+            args.task_id,
+            approval_id=args.approval,
+            reason=args.reason,
+            actor=args.actor,
+            table=table,
+            config=loaded,
+            release_worktree=not args.keep_worktree,
+        )
+        conn.commit()
+        print(result.render())
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def cmd_task_request_change(args: argparse.Namespace) -> int:
+    """T-13: the owner sends the change back; the repair loop re-opens (bounded at 1 + 2)."""
+    conn = db.connect(db.app_dsn())
+    try:
+        result = decline.request_change(
+            conn, args.task_id, approval_id=args.approval, reason=args.reason, actor=args.actor
+        )
+        conn.commit()
+        print(f"task          {result.task_id}  {result.from_state} -> {result.to_state}")
+        print(f"transition    T-13  decision {result.decision}  approval {result.approval_id}")
+        print(f"event         seq {result.event_seq} (human.steering)")
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -748,23 +908,32 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
 
 
 def cmd_policy_check(args: argparse.Namespace) -> int:
-    """One decision. A deny is recorded as a ``policy.decided`` event and returned as a refusal."""
+    """One decision. A deny is recorded as a ``policy.decided`` event and returned as a refusal.
+
+    ``approval_present`` is **resolved by this orchestrator** from ``approvals.check()`` when the
+    request names a task and a gate; there is no flag to supply it (the E0 review's second carry).
+    """
     root, config_dir, _migrations = _resolve_paths(args)
     table = _policy_table(config_dir, root)
-    request = policy.PolicyRequest(
-        action=args.action,
-        effect_tier=args.effect_tier,
-        actor=args.actor,
-        role=args.role,
-        task_id=args.task,
-        data_class=args.data_class,
-        gate=args.gate,
-        first_run=args.first_run,
-        self_change=args.self_change,
-        approval_present=args.approval_present,
-    )
     conn = db.connect(db.app_dsn())
     try:
+        approval_present = False
+        if args.task and args.gate:
+            approval_present = approvals.approval_present(
+                conn, args.task, gate=args.gate, table=table
+            )
+        request = policy.PolicyRequest(
+            action=args.action,
+            effect_tier=args.effect_tier,
+            actor=args.actor,
+            role=args.role,
+            task_id=args.task,
+            data_class=args.data_class,
+            gate=args.gate,
+            first_run=args.first_run,
+            self_change=args.self_change,
+            approval_present=approval_present,
+        )
         try:
             decision = policy.decide(conn, request, table)
         except policy.PolicyDenied as denied:
@@ -822,7 +991,13 @@ def cmd_approval_request(args: argparse.Namespace) -> int:
     conn = db.connect(db.app_dsn())
     try:
         result = approvals.request(
-            conn, args.task_id, args.gate, table=table, requested_by=args.requested_by
+            conn,
+            args.task_id,
+            args.gate,
+            table=table,
+            requested_by=args.requested_by,
+            config=config_module.load(config_dir, repo_root=root),
+            view=args.view,
         )
         conn.commit()
     finally:
@@ -852,13 +1027,20 @@ def cmd_approval_decide(args: argparse.Namespace) -> int:
             surface=args.surface,
             current_policy_version=current,
             override_of=args.override_of,
+            view=args.view,
+            review_ref=args.review_ref,
+            override_review_ref=args.override_review_ref,
         )
         conn.commit()
     finally:
         conn.close()
     print(f"approval      {result.approval_id}  {result.decision} by {result.decided_by}")
     print(f"reason        {result.reason}")
-    print(f"spent         {result.spent_minutes} min  surface {result.surface}")
+    print(f"spent         {result.spent_minutes} min  surface {result.surface}  view {result.view}")
+    if result.review_ref:
+        print(f"review        {result.review_ref}")
+    if result.override_review_ref:
+        print(f"override      review {result.override_review_ref} (the owner's disposition of a block)")
     print(f"event         seq {result.event_seq} (approval.decided)")
     return 0
 
@@ -1095,6 +1277,74 @@ def _build_parser() -> argparse.ArgumentParser:
     retier.add_argument("--actor", default="system")
     retier.set_defaults(handler=cmd_task_retier)
 
+    reported = task_sub.add_parser(
+        "report", help="E1.6: capture, T-09, T-10, the owner packet, T-21 and the change gate"
+    )
+    _add_platform_args(reported)
+    reported.add_argument("task_id")
+    reported.add_argument(
+        "--view", default="owner", choices=(packet.VIEWS), help="the packet rendering (default owner)"
+    )
+    reported.add_argument("--requested-by", default="system")
+    reported.add_argument("--actor", default="system")
+    reported.set_defaults(handler=cmd_task_report)
+
+    rejected = task_sub.add_parser(
+        "reject", help="T-18: the owner rejects the change; the worktree is deleted (the rollback)"
+    )
+    _add_platform_args(rejected)
+    rejected.add_argument("task_id")
+    rejected.add_argument("--approval", required=True, help="the decided reject/stop approval")
+    rejected.add_argument("--reason", required=True, help="the owner's one line")
+    rejected.add_argument("--keep-worktree", action="store_true", help="do not delete the worktree")
+    rejected.add_argument("--actor", default="human:owner")
+    rejected.set_defaults(handler=cmd_task_reject)
+
+    reopened = task_sub.add_parser(
+        "request-change", help="T-13: send the change back for a bounded repair"
+    )
+    reopened.add_argument("task_id")
+    reopened.add_argument("--approval", required=True, help="the decided request_change approval")
+    reopened.add_argument("--reason", required=True, help="what must change (one line)")
+    reopened.add_argument("--actor", default="human:owner")
+    reopened.set_defaults(handler=cmd_task_request_change)
+
+    review_parser = subparsers.add_parser("review", help="the review record (I-3, REV1)")
+    review_sub = review_parser.add_subparsers(dest="review_command", required=True)
+    review_run = review_sub.add_parser(
+        "run", help="one blind REV1 review of the change (a fresh context, no author narrative)"
+    )
+    _add_platform_args(review_run)
+    review_run.add_argument("task_id")
+    review_run.add_argument("--driver", default="claude-code", choices=("claude-code", "fake"))
+    review_run.add_argument(
+        "--fake", default="finish", help="with --driver fake: the scripted conformance behaviour"
+    )
+    review_run.add_argument("--settings", default=None, help="the --settings file (a read-only manifest)")
+    review_run.add_argument(
+        "--model", default="sonnet", help="the reviewer's model alias (never the implementer's)"
+    )
+    review_run.add_argument("--lane", default="lane-claude-review")
+    review_run.add_argument("--worker-id", default="review-worker")
+    review_run.add_argument("--lease-seconds", type=int, default=3600)
+    review_run.add_argument("--wall-s", type=float, default=None)
+    review_run.add_argument("--max-tokens", type=int, default=None)
+    review_run.set_defaults(handler=cmd_review_run)
+
+    packet_parser = subparsers.add_parser("packet", help="the owner-view packet (E1.6)")
+    packet_sub = packet_parser.add_subparsers(dest="packet_command", required=True)
+    packet_show = packet_sub.add_parser(
+        "show", help="render the packet for a view (no gate is opened, nothing is recorded)"
+    )
+    _add_platform_args(packet_show)
+    packet_show.add_argument("task_id")
+    packet_show.add_argument("--view", default="owner", choices=packet.VIEWS)
+    packet_show.add_argument("--gate", default="change")
+    packet_show.set_defaults(handler=cmd_packet_show)
+    packet_read = packet_sub.add_parser("read", help="print a recorded packet exactly as it was recorded")
+    packet_read.add_argument("packet_ref")
+    packet_read.set_defaults(handler=cmd_packet_read)
+
     audit_parser = subparsers.add_parser("audit", help="the audit export")
     audit_sub = audit_parser.add_subparsers(dest="audit_command", required=True)
     export = audit_sub.add_parser("export", help="write and re-verify one task's packet")
@@ -1117,7 +1367,8 @@ def _build_parser() -> argparse.ArgumentParser:
     check.add_argument("--gate", default=None, help="a gate name, e.g. change or first_run")
     check.add_argument("--first-run", action="store_true", help="the first_run gate is being asked")
     check.add_argument("--self-change", action="store_true", help="a policy/CI/AGENTS.md/matrix change")
-    check.add_argument("--approval-present", action="store_true", help="a valid approval is recorded")
+    # There is deliberately no --approval-present: giving --task and --gate makes the platform resolve
+    # it from approvals.check() (the E0 review's second carry). A flag would be a caller-supplied truth.
     check.add_argument("--json", action="store_true")
     check.set_defaults(handler=cmd_policy_check)
     selftest = policy_sub.add_parser("selftest", help="run the five startup checks")
@@ -1134,6 +1385,9 @@ def _build_parser() -> argparse.ArgumentParser:
     req.add_argument("task_id")
     req.add_argument("--gate", required=True, help="change, plan, merge, intake_triage, ...")
     req.add_argument("--requested-by", default="system")
+    req.add_argument(
+        "--view", default="owner", choices=packet.VIEWS, help="the packet rendering (default owner)"
+    )
     req.set_defaults(handler=cmd_approval_request)
     dec = approval_sub.add_parser("decide", help="record a human decision (terminal)")
     _add_platform_args(dec)
@@ -1145,7 +1399,21 @@ def _build_parser() -> argparse.ArgumentParser:
     dec.add_argument("--actor", default="human:owner")
     dec.add_argument("--spent-minutes", type=int, required=True)
     dec.add_argument("--surface", default="cli")
-    dec.add_argument("--override-of", default=None)
+    dec.add_argument("--override-of", default=None, help="the approval this decision reverses")
+    dec.add_argument(
+        "--view",
+        default=None,
+        choices=approvals.REVIEW_VIEWS,
+        help="the view the decision was taken on (AM-002 §4; default coding_reviewer)",
+    )
+    dec.add_argument(
+        "--review-ref", default=None, help="the review record the decision rests on (AM-002 §4)"
+    )
+    dec.add_argument(
+        "--override-review-ref",
+        default=None,
+        help="the blocking review this approve disposes of (AM-002 §5; needs a one-line reason)",
+    )
     dec.set_defaults(handler=cmd_approval_decide)
     lst = approval_sub.add_parser("list", help="list approvals")
     lst.add_argument("--task", dest="task_id", default=None)

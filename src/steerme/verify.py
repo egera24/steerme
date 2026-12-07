@@ -134,6 +134,9 @@ class GateSet:
     commit: str
     started_at: str
     ended_at: str
+    #: The gates the class profile requires and this build does not have, each with its reason. They
+    #: are recorded, not run — and the packet shows them as "not run", never as a pass (E1.5 §2).
+    deferred: tuple[dict[str, Any], ...] = ()
 
     def by_gate(self, gate_id: str) -> GateEvidence | None:
         return next((gate for gate in self.gates if gate.gate_id == gate_id), None)
@@ -143,6 +146,10 @@ class GateSet:
         for gate in self.gates:
             lines.append(gate.render())
         lines.append(f"composition   {self.composition.upper()}  (worst-of: fail > error > not_run > pass)")
+        if self.deferred:
+            lines.append(
+                "deferred      " + ", ".join(str(item.get("gate_id")) for item in self.deferred)
+            )
         if self.evidence_ref:
             lines.append(f"evidence      {self.evidence_ref}")
         return "\n".join(lines)
@@ -703,7 +710,74 @@ def run_profile(
         commit=base_commit,
         started_at=started_at,
         ended_at=ended_at,
+        deferred=tuple(deferred),
     )
+
+
+#: The section `run_profile` writes after the gates; `latest` reads it back by these keys.
+GATE_SET_KEYS: tuple[str, ...] = ("profile_id", "composition", "gates", "diff", "deferred")
+
+
+def latest(conn: psycopg.Connection, task_id: str) -> GateSet | None:
+    """The task's most recent ``GateSet`` artifact, re-read from its bytes (E1.6's packet/review).
+
+    The ladder writes the set as an ``evidence`` artifact; the attempt record is also an
+    ``evidence`` artifact, so a candidate is only accepted when its payload carries the gate-set
+    keys. Returns ``None`` when no ladder has run for the task — which the caller must record as
+    "the gates did not run", never as a pass.
+    """
+    import json
+
+    rows = conn.execute(
+        "SELECT id FROM artifact WHERE task_id = %s AND kind = 'evidence' "
+        "AND redaction_state <> 'quarantined' ORDER BY created_at DESC, id DESC",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(artifacts.read(conn, row["id"]))
+        except Exception:  # noqa: BLE001 - a non-gate evidence artifact is simply not this one
+            continue
+        if not isinstance(payload, dict) or any(key not in payload for key in GATE_SET_KEYS):
+            continue
+        gates: list[GateEvidence] = []
+        for raw in payload.get("gates") or []:
+            if not isinstance(raw, dict):
+                continue
+            gates.append(
+                GateEvidence(
+                    gate_id=str(raw.get("gate_id")),
+                    verdict=str(raw.get("verdict")),
+                    command=str(raw.get("command") or ""),
+                    cwd=str(raw.get("cwd") or ""),
+                    commit=str(raw.get("commit") or ""),
+                    exit_code=raw.get("exit_code"),
+                    skipped_reason=raw.get("skipped_reason"),
+                    duration_ms=int(raw.get("duration_ms") or 0),
+                    tool=str(raw.get("tool") or ""),
+                    tool_version=str(raw.get("tool_version") or ""),
+                    env_digest=str(raw.get("env_digest") or ""),
+                    run_index=int(raw.get("run_index") or 1),
+                    reproduction_of=raw.get("reproduction_of"),
+                    counts=dict(raw.get("counts") or {}),
+                    artifact_ref=raw.get("artifact_ref"),
+                    detail=str(raw.get("detail") or ""),
+                )
+            )
+        return GateSet(
+            task_id=task_id,
+            profile_id=str(payload.get("profile_id")),
+            gates=tuple(gates),
+            composition=str(payload.get("composition")),
+            evidence_ref=row["id"],
+            commit=str(payload.get("commit") or ""),
+            started_at=str(payload.get("started_at") or ""),
+            ended_at=str(payload.get("ended_at") or ""),
+            deferred=tuple(
+                item for item in (payload.get("deferred") or []) if isinstance(item, dict)
+            ),
+        )
+    return None
 
 
 def _red_before_fix(
@@ -797,6 +871,7 @@ __all__ = [
     "added_tests",
     "compose",
     "diff_paths",
+    "latest",
     "parse_counts",
     "profile",
     "run_command",

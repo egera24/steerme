@@ -242,6 +242,10 @@ def parse_stream_line(line: str, *, session_id: str = "") -> list[RuntimeEvent]:
             kind="session_ended",
             session_ref=session_id,
             usage=None,
+            # The CLI's `result` line carries the session's **final message**; E1.6's review reads
+            # the reviewer's structured findings from it, so it travels as the event's text rather
+            # than being dropped.
+            text=str(payload.get("result") or ""),
             cost_usd=f"{float(cost):.6f}" if isinstance(cost, (int, float)) else None,
             cost_source="claude-code:total_cost_usd" if isinstance(cost, (int, float)) else None,
         )

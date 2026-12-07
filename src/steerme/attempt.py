@@ -83,6 +83,9 @@ class AttemptOutcome:
     ledger_rows: int
     cost_usd_total: str
     cost_coverage: str
+    #: The harness's final message (its `result` line, plus any streamed text). The review engine
+    #: reads the reviewer's structured findings from it; an implement attempt simply has one too.
+    final_text: str = ""
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -103,6 +106,7 @@ class AttemptOutcome:
             "ledger_rows": self.ledger_rows,
             "cost_usd": self.cost_usd_total,
             "cost_coverage": self.cost_coverage,
+            "final_text_chars": len(self.final_text),
         }
 
 
@@ -237,6 +241,9 @@ def run_attempt(
     exit_code: int | None = None
     last_turn_at: float | None = None
     sampled = 0
+    #: The harness's own words: streamed text plus its `result` line. The review engine reads the
+    #: reviewer's structured findings from here; nothing in this module interprets the text.
+    text_chunks: list[str] = []
 
     try:
         eventlog.append(
@@ -264,6 +271,8 @@ def run_attempt(
         session = runtime.start(request)
         for event in runtime.stream(session):
             now = clock()
+            if event.kind in ("text_delta", "session_ended") and event.text:
+                text_chunks.append(event.text)
             if event.kind in ("turn_started", "turn_ended"):
                 # One model response is one turn. Claude Code's stream says `turn_ended` (an
                 # assistant message) and never `turn_started`, so counting only the latter left
@@ -364,6 +373,7 @@ def run_attempt(
             if killed:
                 stop_reason = STOPPED_AT_CAP if stopped_by else stop_reason
     used = clock() - started
+    final_text = "".join(text_chunks)[-200_000:]
     # A harness that exits non-zero without reporting an error has still failed: "finished" means
     # the attempt ended *well*, and the first live attempt (exit 1, no stream, no error event)
     # showed what happens when a reader trusts the absence of an event.
@@ -418,6 +428,7 @@ def run_attempt(
         "wall_used_s": f"{used:.3f}",
         "killed_at_cap": killed,
         "budget": budget.as_payload(),
+        "final_text_chars": len(final_text),
         "capabilities": {
             "harness": capabilities.harness,
             "version": capabilities.version,
@@ -540,6 +551,7 @@ def run_attempt(
         ledger_rows=ledger_rows,
         cost_usd_total=f"{cost_total:.4f}",
         cost_coverage=coverage,
+        final_text=final_text,
     )
 
 

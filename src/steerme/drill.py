@@ -45,6 +45,18 @@ from .refusal import CONFLICT, PROTOCOL, Refusal
 #: sha256 of the empty executable: nothing ran, so nothing has a hash — this says so.
 NO_HARNESS_SHA256 = hashlib.sha256(b"").hexdigest()
 STEP_LABEL = "e0.5-drill-local-step"
+#: ``design/data-model.md`` §2's two closed sets, for the step a caller starts (E1.6's review).
+STAGES: tuple[str, ...] = ("plan", "implement", "verify", "review", "deliver")
+STEP_KINDS: tuple[str, ...] = (
+    "model",
+    "tool",
+    "gate",
+    "review",
+    "effect",
+    "workspace",
+    "approval",
+    "reconcile",
+)
 STALE_FENCE_SEVERITY = "S3"
 STALE_FENCE_CLASS = "lease"
 
@@ -150,6 +162,16 @@ class DrillReport:
 
 def _next_run(conn: psycopg.Connection, task_id: str) -> int:
     row = conn.execute("SELECT count(*) AS n FROM run WHERE task_id = %s", (task_id,)).fetchone()
+    return int(row["n"]) + 1
+
+
+def _next_attempt_n(conn: psycopg.Connection, task_id: str) -> int:
+    """The next attempt number **for the task** (`A-<task>-<n>` is task-wide, migration 0001)."""
+    row = conn.execute(
+        "SELECT count(*) AS n FROM attempt AS a JOIN step AS s ON s.id = a.step_id "
+        "JOIN run AS r ON r.id = s.run_id WHERE r.task_id = %s",
+        (task_id,),
+    ).fetchone()
     return int(row["n"]) + 1
 
 
@@ -361,6 +383,146 @@ def resume_attempt(
         attempt_n=n,
         lease_seq=updated["lease_seq"],
         input_ref=step["input_ref"] or task["request_ref"],
+        data_class=task["data_class"],
+    )
+
+
+def start_step(
+    conn: psycopg.Connection,
+    task_id: str,
+    *,
+    stage: str,
+    kind: str,
+    label: str,
+    worker_id: str,
+    lease_seconds: int = 3600,
+    table: "policy.PolicyTable | None" = None,
+    harness: str = "none",
+    harness_version: str = "none",
+    harness_sha256: str = NO_HARNESS_SHA256,
+    lane_id: str = "none",
+    model_alias: str = "role:none",
+    isolation_tier: str = "T0",
+    isolation_label: str = "no isolation claim is made for this step",
+    workspace_ref: str = "none",
+    input_ref: str | None = None,
+    policy_action: str = "A5",
+    policy_actor: str = "system",
+) -> Claim:
+    """Begin a **new step** of an existing task: a run row, the step, attempt 1 and its fence.
+
+    ``claim_task`` claims a *queued* task (T-06) and is the only path that starts the implement
+    stage. E1.6's review is a step of a task that is already ``reviewing``, so it needs the run/step
+    half of the claim without the transition — this is that half, in one place, under the same
+    guards: the task is non-terminal, not closed, and has no open approval.
+
+    The policy decision is the step's own action (A5 review/adjudicate at the task's tier); a deny
+    refuses before any row is written. The caller commits.
+    """
+    if conn.autocommit:
+        raise Refusal(CONFLICT, "a step must be started inside a transaction (data-model.md §10 invariant 1)")
+    if stage not in STAGES:
+        raise Refusal(PROTOCOL, f"stage {stage!r} is not one of {', '.join(STAGES)}")
+    if kind not in STEP_KINDS:
+        raise Refusal(PROTOCOL, f"step kind {kind!r} is not one of {', '.join(STEP_KINDS)}")
+    table = table or policy.shipped_table()
+    task = conn.execute("SELECT * FROM task WHERE id = %s FOR UPDATE", (task_id,)).fetchone()
+    if task is None:
+        raise Refusal(CONFLICT, f"task {task_id} does not exist")
+    if task["state"] == "closed":
+        raise Refusal(CONFLICT, f"task {task_id} is closed ({task['outcome']}); no step runs on it")
+    open_approval = conn.execute(
+        "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL LIMIT 1", (task_id,)
+    ).fetchone()
+    if open_approval is not None:
+        raise Refusal(
+            CONFLICT,
+            f"task {task_id} has an open approval ({open_approval['id']}); no step runs while a gate waits",
+            detail="the owner decides, or the row is disposed of, before the work continues",
+        )
+    policy.decide(
+        conn,
+        policy.PolicyRequest(
+            action=policy_action,
+            effect_tier=task["risk_tier"],
+            actor=policy_actor,
+            role=stage,
+            task_id=task_id,
+            data_class=task["data_class"],
+            budget_remaining=str(task["cost_cap_usd"]),
+        ),
+        table,
+    )
+    seq = conn.execute(
+        "SELECT count(*) AS n FROM step AS s JOIN run AS r ON r.id = s.run_id WHERE r.task_id = %s",
+        (task_id,),
+    ).fetchone()["n"]
+    seq = int(seq) + 1
+    run_id = f"R-{task_id.removeprefix('T-')}-{_next_run(conn, task_id):02d}"
+    conn.execute(
+        """
+        INSERT INTO run (
+            id, task_id, workflow_version, harness, harness_version, harness_sha256, lane_id,
+            model_alias, isolation_tier, isolation_label, workspace_ref, budget_json, egress_mode,
+            started_at
+        ) VALUES (
+            %(id)s, %(task_id)s, %(workflow)s, %(harness)s, %(harness_version)s, %(hash)s,
+            %(lane)s, %(model)s, %(tier)s, %(label)s, %(workspace)s, %(budget)s, 'none', now()
+        )
+        """,
+        {
+            "id": run_id,
+            "task_id": task_id,
+            "workflow": tasks.WORKFLOW_VERSION,
+            "harness": harness,
+            "harness_version": harness_version,
+            "hash": harness_sha256,
+            "lane": lane_id,
+            "model": model_alias,
+            "tier": isolation_tier,
+            "label": isolation_label,
+            "workspace": workspace_ref,
+            "budget": _budget(task),
+        },
+    )
+    step_id = f"S-{task_id.removeprefix('T-')}-{seq:03d}"
+    conn.execute(
+        """
+        INSERT INTO step (
+            id, run_id, seq, stage, kind, label, state, attempt_count, lease_seq,
+            lease_expires_at, heartbeat_at, input_ref, started_at
+        ) VALUES (
+            %(id)s, %(run)s, %(seq)s, %(stage)s, %(kind)s, %(label)s, 'running', 1, 1,
+            now() + %(lease)s * interval '1 second', now(), %(input)s, now()
+        )
+        """,
+        {
+            "id": step_id,
+            "run": run_id,
+            "seq": seq,
+            "stage": stage,
+            "kind": kind,
+            "label": label,
+            "lease": lease_seconds,
+            "input": input_ref or task["request_ref"],
+        },
+    )
+    attempt_id = f"A-{task_id.removeprefix('T-')}-{_next_attempt_n(conn, task_id):02d}"
+    conn.execute(
+        """
+        INSERT INTO attempt (id, step_id, n, fencing_token, worker_id, started_at)
+        VALUES (%s, %s, 1, 1, %s, now())
+        """,
+        (attempt_id, step_id, worker_id),
+    )
+    return Claim(
+        task_id=task_id,
+        run_id=run_id,
+        step_id=step_id,
+        attempt_id=attempt_id,
+        attempt_n=1,
+        lease_seq=1,
+        input_ref=task["request_ref"],
         data_class=task["data_class"],
     )
 

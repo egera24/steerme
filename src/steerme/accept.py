@@ -30,7 +30,7 @@ from dataclasses import dataclass
 
 import psycopg
 
-from . import approvals, eventlog, lifecycle, policy
+from . import approvals, eventlog, lifecycle, policy, review
 from .refusal import APPROVAL_UNAVAILABLE, CONFLICT, PROTOCOL, Refusal
 
 #: The only delivery target E1 can close without delivering anything (D-071: no push, no PR, no merge).
@@ -115,15 +115,40 @@ def accept_change(
             APPROVAL_UNAVAILABLE,
             f"approval {approval_id}'s decision is {verdict.decision!r}, not an approval",
         )
-    # AM-002 §5's review-block guard needs the review record, which is E1.6's work (the review store
-    # and `approval.review_ref` do not exist yet — a carried item from the pre-E1 review). Until then
-    # an acceptance is the owner's act alone, and AC-E1-20 in the brief tracks the gap by name.
+    # AM-002 §5's review-block guard, in code: a `code_review` change is refused while its required
+    # review is absent, and a recorded `block` is binding until the owner disposed of it — which the
+    # approval row records as `override_review_ref`. The decision did not have to name the review;
+    # the platform resolves the task's most recent one, exactly as the gate did.
+    required_tier = review.required_tier(row, diff=None).tier
+    recorded = review.latest(conn, task_id)
+    if required_tier == "code_review" and recorded is None:
+        raise Refusal(
+            CONFLICT,
+            "a code_review change cannot be accepted: no review is recorded",
+            detail=(
+                "AM-002 §5: the tier's required review is part of the change's evidence; at E1 the "
+                "owner's recorded reviewer_unavailable act is the RQ-11 path"
+            ),
+        )
+    if recorded is not None and recorded.verdict == "block":
+        if approval["override_review_ref"] != recorded.findings_ref:
+            raise Refusal(
+                CONFLICT,
+                "the recorded review blocks this change: the acceptance needs the owner's disposition",
+                detail=(
+                    f"review {recorded.findings_ref} has verdict `block`; the acceptance is valid only "
+                    "after the decision that approved it set override_review_ref to that review "
+                    "(AM-002 §5, FR-REV-06)"
+                ),
+            )
     result = lifecycle.perform(
         conn,
         task_id,
         "T-29",
         actor=actor,
         reason=reason.strip(),
+        stage="deliver",
+        review_ref=recorded.findings_ref if recorded is not None else None,
     )
     # The acceptance's own record: the approval, the gate and the versions the owner saw. It is a
     # `human.steering` event (the existing vocabulary for a typed human act); no new event type is

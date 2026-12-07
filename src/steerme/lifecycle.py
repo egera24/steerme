@@ -50,6 +50,9 @@ PARK_REASONS: tuple[str, ...] = (
     "dependency",
 )
 
+#: ``design/data-model.md`` §2: the pipeline stages a ``task.transitioned`` payload may name.
+STAGES: tuple[str, ...] = ("plan", "implement", "verify", "review", "deliver")
+
 
 @dataclass(frozen=True)
 class Transition:
@@ -72,6 +75,43 @@ TRANSITIONS: dict[str, Transition] = {
         "queued",
         "human triage or clarification answered",
         "the missing field is now present; policy allows (policy is E0.4)",
+    ),
+    # The implement stage's exit (E1.6): the attempt ended, the workspace is there and the split
+    # diffs are captured. Its evidence is the artifacts, not a claim.
+    "T-09": Transition(
+        "T-09",
+        ("working",),
+        "verifying",
+        "the agent's turn ended and the worktree holds a captured change",
+        "workspace exists; source.diff/test.diff captured; no open approval",
+    ),
+    # The verify stage's exit: the ladder composed a pass. A `not_run`, `error` or `fail` in the set
+    # cannot reach here — that is the whole point of worst-of and of `not_run` being first-class.
+    "T-10": Transition(
+        "T-10",
+        ("verifying",),
+        "reviewing",
+        "the gate set composed a pass",
+        "every required gate ran; composition is pass; the evidence artifact exists; no open approval",
+    ),
+    # The review stage's exit (E1.6): REV1 ran, nothing binding blocks, and the packet is recorded.
+    "T-21": Transition(
+        "T-21",
+        ("reviewing",),
+        "parked",
+        "the owner-view packet is ready (gate `change`)",
+        "REV1 ran and covers the captured diff; no gating finding; the packet artifact records the "
+        "current evidence hash",
+        park_reasons=("approval",),
+    ),
+    # A request-change decision (or a binding finding) sends the change back to the implement stage
+    # (E1.4's bounded repair loop owns the bound; this row records the move).
+    "T-13": Transition(
+        "T-13",
+        ("parked",),
+        "working",
+        "the owner requested a change, or a binding review finding needs a repair",
+        "the implement/repair chain is within its bound (1 + 2)",
     ),
     # T-06 is performed by `drill.claim_task`, which owns the WIP cap, the budget and the A3
     # policy decision before calling this function; the row's remaining guard (no open approval)
@@ -152,6 +192,7 @@ class TransitionResult:
     replayed: bool
     event_type: str | None = None
     event_seq: int | None = None
+    stage: str | None = None
 
 
 def transition_row(transition_id: str) -> Transition:
@@ -165,7 +206,8 @@ def transition_row(transition_id: str) -> Transition:
         raise Refusal(
             CONFLICT,
             f"{transition_id} is not a transition of this build's state machine "
-            "(state-machine.md §4 names it; this build implements T-05, T-06, T-17, T-18, T-23, T-24, T-29)",
+            "(state-machine.md §4 names it; this build implements T-05, T-06, T-09, T-10, T-13, "
+            "T-17, T-18, T-21, T-23, T-24, T-29)",
         )
     return entry
 
@@ -186,6 +228,139 @@ def _refusal_exists(conn: psycopg.Connection, task_id: str, code: str) -> bool:
     return row["n"] > 0
 
 
+def _open_approval(conn: psycopg.Connection, task_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL LIMIT 1", (task_id,)
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def _guard_workspace_change(conn: psycopg.Connection, task_id: str) -> None:
+    """T-09: the workspace exists and the change is captured as two split diff artifacts."""
+    from . import workspace as workspace_module
+
+    open_id = _open_approval(conn, task_id)
+    if open_id is not None:
+        raise Refusal(
+            CONFLICT, f"T-09's guard is not met: approval {open_id} is open for task {task_id}"
+        )
+    try:
+        workspace_module.recorded(conn, task_id)
+    except Refusal as exc:
+        raise Refusal(
+            CONFLICT,
+            f"T-09's guard is not met: {exc.message}",
+            detail="a change is verified in its own worktree; nothing was captured",
+        ) from exc
+    captured = conn.execute(
+        "SELECT count(DISTINCT kind) AS n FROM artifact WHERE task_id = %s "
+        "AND kind IN ('source_diff', 'test_diff')",
+        (task_id,),
+    ).fetchone()["n"]
+    if int(captured) < 2:
+        raise Refusal(
+            CONFLICT,
+            f"T-09's guard is not met: the split source.diff/test.diff are not captured for {task_id}",
+            detail="run `steerme workspace diff <task>` (or the ladder) so the change is on the record",
+        )
+
+
+def _guard_gate_set(conn: psycopg.Connection, task_id: str) -> None:
+    """T-10: the ladder ran and composed ``pass`` — a ``not_run`` or ``error`` cannot reach review."""
+    from . import verify as verify_module
+
+    open_id = _open_approval(conn, task_id)
+    if open_id is not None:
+        raise Refusal(
+            CONFLICT, f"T-10's guard is not met: approval {open_id} is open for task {task_id}"
+        )
+    gate_set = verify_module.latest(conn, task_id)
+    if gate_set is None:
+        raise Refusal(
+            CONFLICT,
+            f"T-10's guard is not met: no gate set is recorded for {task_id}",
+            detail="run `steerme verify run <task>`: a change reaches review on evidence, not on a claim",
+        )
+    if gate_set.composition != "pass":
+        raise Refusal(
+            CONFLICT,
+            f"T-10's guard is not met: the gate set composed {gate_set.composition!r}, not 'pass'",
+            detail=(
+                "the worst-of rule keeps a change out of review while a gate failed, errored or did "
+                "not run (T-11 repairs, or the owner escalates)"
+            ),
+        )
+
+
+def _guard_packet(
+    conn: psycopg.Connection,
+    task_id: str,
+    *,
+    packet_ref: str | None,
+    review_ref: str | None,
+) -> None:
+    """T-21: REV1 ran and covers the change, nothing gates, and the packet shows the current evidence."""
+    from . import audit, packet as packet_module, review as review_module
+
+    if not packet_ref:
+        raise Refusal(
+            CONFLICT,
+            "T-21's guard is not met: no packet artifact was supplied",
+            detail="the gate opens on the packet the owner reads (`steerme task report <task>`)",
+        )
+    row = conn.execute("SELECT kind FROM artifact WHERE id = %s", (packet_ref,)).fetchone()
+    if row is None or row["kind"] != "packet":
+        raise Refusal(CONFLICT, f"T-21's guard is not met: {packet_ref} is not a packet artifact")
+    recorded = review_module.latest(conn, task_id)
+    if recorded is None:
+        raise Refusal(
+            CONFLICT,
+            f"T-21's guard is not met: REV1 has not run for task {task_id}",
+            detail="run `steerme review run <task>` before the gate opens (FR-REV-01: every change)",
+        )
+    if review_ref and recorded.findings_ref != review_ref:
+        raise Refusal(
+            CONFLICT,
+            f"T-21's guard is not met: the named review {review_ref} is not the task's latest "
+            f"({recorded.findings_ref})",
+            detail="a decision on an older review would be a decision on a different change",
+        )
+    if recorded.gating_findings:
+        raise Refusal(
+            CONFLICT,
+            f"T-21's guard is not met: the review has {len(recorded.gating_findings)} gating "
+            "finding(s); findings blockers must be zero before the gate opens",
+            detail=f"the change goes back through T-13 for a repair ({recorded.findings_ref})",
+        )
+    shown = packet_module.evidence_hash(conn, packet_ref)
+    current = audit.approval_evidence_hash(conn, task_id)
+    if shown != current:
+        raise Refusal(
+            CONFLICT,
+            "T-21's guard is not met: the packet shows an older evidence hash than the store holds",
+            detail=(
+                f"packet {shown[:16]}… vs current {current[:16]}…; rebuild the packet so the owner "
+                "decides on what is there now"
+            ),
+        )
+
+
+def _guard_repair_bound(conn: psycopg.Connection, task_id: str) -> None:
+    """T-13: the implement/repair chain is within 1 + 2 attempts (E1.4's bound, enforced here too)."""
+    attempts = conn.execute(
+        "SELECT count(*) AS n FROM attempt AS a JOIN step AS s ON s.id = a.step_id "
+        "WHERE s.run_id IN (SELECT id FROM run WHERE task_id = %s) AND s.stage = 'implement'",
+        (task_id,),
+    ).fetchone()["n"]
+    if int(attempts) >= 3:
+        raise Refusal(
+            CONFLICT,
+            f"T-13's guard is not met: task {task_id} has already spent {attempts} implement "
+            "attempt(s); the chain is bounded at 1 + 2 repairs",
+            detail="the third failure parks ESC-02 for the owner, not another attempt (E1.4)",
+        )
+
+
 def perform(
     conn: psycopg.Connection,
     task_id: str,
@@ -198,6 +373,9 @@ def perform(
     code: str | None = None,
     worktree: str | None = None,
     resolved: bool = False,
+    stage: str | None = None,
+    packet_ref: str | None = None,
+    review_ref: str | None = None,
 ) -> TransitionResult:
     """Perform one transition on a task, in the caller's transaction.
 
@@ -206,6 +384,11 @@ def perform(
       second event (rule 4);
     - a transition whose source state is not in the row's ``sources`` is a ``conflict``;
     - the state change and exactly one ``task.transitioned`` commit together (invariant 1).
+
+    ``stage`` (AM-003's carry, ``events.md`` §5.1) is the pipeline stage the transition belongs to —
+    ``plan``/``implement``/``verify``/``review``/``deliver``. E0's transitions do not know it; the
+    E1 rows that do (T-09, T-10, T-21, T-29) carry it in the event payload, so a reader can place the
+    transition without inferring it from the state name.
     """
     if conn.autocommit:
         raise Refusal(
@@ -216,6 +399,8 @@ def perform(
     entry = transition_row(transition_id)
     if not isinstance(reason, str) or not reason.strip():
         raise Refusal(PROTOCOL, f"{transition_id}: a transition needs a non-empty reason")
+    if stage is not None and stage not in STAGES:
+        raise Refusal(PROTOCOL, f"stage {stage!r} is not one of {', '.join(STAGES)}")
 
     row = conn.execute("SELECT * FROM task WHERE id = %s FOR UPDATE", (task_id,)).fetchone()
     if row is None:
@@ -326,6 +511,14 @@ def perform(
                 f"T-29 needs a recorded `change` approve for task {task_id}; none is in the store "
                 "(the owner's acceptance is what completes the change)",
             )
+    if transition_id == "T-09":
+        _guard_workspace_change(conn, task_id)
+    if transition_id == "T-10":
+        _guard_gate_set(conn, task_id)
+    if transition_id == "T-21":
+        _guard_packet(conn, task_id, packet_ref=packet_ref, review_ref=review_ref)
+    if transition_id == "T-13":
+        _guard_repair_bound(conn, task_id)
 
     conn.execute(
         """
@@ -351,6 +544,12 @@ def perform(
         "transition": transition_id,
         "worktree": worktree,
     }
+    if stage:
+        payload["stage"] = stage
+    if packet_ref:
+        payload["packet_ref"] = packet_ref
+    if review_ref:
+        payload["review_ref"] = review_ref
     if target_park:
         payload["park_reason"] = target_park
     if target_outcome:
@@ -375,4 +574,5 @@ def perform(
         replayed=False,
         event_type=event.type,
         event_seq=event.seq,
+        stage=stage,
     )

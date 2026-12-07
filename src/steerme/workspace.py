@@ -42,6 +42,7 @@ matches ``tests/a/b.py``. That reading is stated here because a glob dialect is 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import shutil
 import subprocess
@@ -1033,6 +1034,42 @@ def _strip_prefix(value: str, prefix: str) -> str | None:
     return value
 
 
+def _register_diff(
+    conn: psycopg.Connection, content: bytes, *, kind: str, task_id: str, data_class: str
+):
+    """Register a diff artifact, **reusing** an identical one the task already holds.
+
+    Content addressing is the point: two captures of the same bytes are the same artifact, and
+    registering a second row for them would move the task's evidence digest for no reason — which
+    would invalidate an open approval every time a packet was re-rendered or a ladder re-run. The
+    bytes are compared by their hash, so a real change is still a new artifact.
+    """
+    digest = hashlib.sha256(content).hexdigest()
+    existing = conn.execute(
+        "SELECT id, sha256, uri, bytes FROM artifact WHERE task_id = %s AND kind = %s AND sha256 = %s "
+        "AND redaction_state <> 'quarantined' ORDER BY created_at, id LIMIT 1",
+        (task_id, kind, digest),
+    ).fetchone()
+    if existing is not None:
+        from .artifacts import ArtifactRef
+
+        return ArtifactRef(
+            id=existing["id"],
+            sha256=existing["sha256"],
+            uri=existing["uri"],
+            bytes=existing["bytes"],
+        )
+    return artifacts.register(
+        conn,
+        content,
+        kind=kind,
+        scope="task",
+        data_class=data_class,
+        media_type="text/x-diff",
+        task_id=task_id,
+    )
+
+
 def capture_diff(conn: psycopg.Connection, task_id: str, *, config: Any) -> DiffSet:
     """Capture the workspace's diff against its base commit and split it source/test.
 
@@ -1086,23 +1123,19 @@ def capture_diff(conn: psycopg.Connection, task_id: str, *, config: Any) -> Diff
             test_files.append(path)
         else:
             source_chunks.append(chunk)
-    source = artifacts.register(
+    source = _register_diff(
         conn,
         "".join(source_chunks).encode("utf-8"),
         kind="source_diff",
-        scope="task",
-        data_class=task["data_class"],
-        media_type="text/x-diff",
         task_id=task["id"],
+        data_class=task["data_class"],
     )
-    test = artifacts.register(
+    test = _register_diff(
         conn,
         "".join(test_chunks).encode("utf-8"),
         kind="test_diff",
-        scope="task",
-        data_class=task["data_class"],
-        media_type="text/x-diff",
         task_id=task["id"],
+        data_class=task["data_class"],
     )
     return DiffSet(
         source_ref=source.id,

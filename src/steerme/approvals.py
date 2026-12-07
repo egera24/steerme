@@ -47,7 +47,14 @@ from typing import Any
 
 import psycopg
 
-from . import audit, eventlog, lifecycle
+from . import (
+    audit,
+    eventlog,
+    lifecycle,
+    packet as packet_module,
+    review,
+    workspace as workspace_module,
+)
 from .artifacts import register as register_artifact
 from .canonical import canonical_json_bytes, canonical_timestamp
 from .policy import PolicyTable
@@ -75,6 +82,10 @@ SURFACES: tuple[str, ...] = ("cli", "board", "out_of_band", "notification")
 DECISION_SURFACES: tuple[str, ...] = ("cli", "board", "out_of_band")
 CAUSES: tuple[str, ...] = ("diff_change", "policy_change", "evidence_change")
 REVIEWER_MODES: tuple[str, ...] = ("owner", "agent", "absent")
+#: AM-002 §4: the view a decision was taken on. A row with no view reads as ``coding_reviewer``
+#: (every pre-AM-002 row); a new decision stores the resolved value, so the record is complete.
+REVIEW_VIEWS: tuple[str, ...] = ("owner", "coding_reviewer")
+DEFAULT_VIEW = "coding_reviewer"
 #: The one refusal code the gate-side path records (AM-002 §3, §6).
 RQ_11 = "RQ-11"
 
@@ -105,6 +116,9 @@ class DecideResult:
     surface: str
     override_of: str | None
     event_seq: int
+    view: str = DEFAULT_VIEW
+    review_ref: str | None = None
+    override_review_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -192,11 +206,18 @@ def request(
     *,
     table: PolicyTable,
     requested_by: str = "system",
+    config: Any = None,
+    view: str = packet_module.DEFAULT_VIEW,
+    packet_ref: str | None = None,
 ) -> RequestResult:
     """Open one approval for ``(task_id, gate)``: a row, its packet artifact and the event.
 
-    The tier comes from the task's risk tier; ``packet_ref`` is a rendered ``audit_export`` artifact
-    and ``evidence_hash`` is the evidence digest the decision will be bound to. The caller commits.
+    The tier comes from the task's risk tier; ``packet_ref`` is the **oversight packet** (E1.6,
+    AM-001 §3) rendered for ``view`` — the owner view is the acceptance artefact — and
+    ``evidence_hash`` is the evidence digest the decision will be bound to. The packet is built
+    **after** the change's diff is captured and before the approval row, so the hash it displays is
+    the hash the row stores. The full record export is still written and linked by the event
+    (``audit_export_ref``), which is what ``steerme audit verify`` re-reads.
     """
     if conn.autocommit:
         raise Refusal(
@@ -231,8 +252,30 @@ def request(
         )
 
     tier = table.approval_tier(task["risk_tier"])
-    exported = audit.export(conn, task_id)
+    # The change's bytes are captured **once**, before the evidence digest: capture registers new
+    # artifacts, so a second capture after the hash would move it and no decision could ever be
+    # current. A task that has a workspace but cannot be diffed is a refusal, never a packet without
+    # a change.
+    diff = None
+    if config is not None:
+        try:
+            workspace_module.recorded(conn, task_id)
+        except Refusal:
+            diff = None
+        else:
+            diff = workspace_module.capture_diff(conn, task_id, config=config)
     evidence_hash = audit.approval_evidence_hash(conn, task_id)
+    exported = audit.export(conn, task_id)
+    if packet_ref is None:
+        built = packet_module.build(conn, task_id, view=view, gate=gate, diff=diff)
+        recorded_packet = packet_module.record(conn, built, data_class=task["data_class"])
+        packet_ref = recorded_packet.artifact_ref
+    if audit.approval_evidence_hash(conn, task_id) != evidence_hash:
+        raise Refusal(
+            CONFLICT,
+            "the evidence moved while the packet was being built; the gate is not opened on a stale page",
+            detail="re-run the report: the packet must display the hash the decision will store",
+        )
     approval_id = _next_approval_id(conn, task_id)
     requested_at = datetime.now(UTC)
     conn.execute(
@@ -254,7 +297,7 @@ def request(
             "by": requested_by,
             "evidence": evidence_hash,
             "policy": table.policy_version,
-            "packet_ref": exported.artifact.id,
+            "packet_ref": packet_ref,
         },
     )
     event = eventlog.append(
@@ -267,7 +310,9 @@ def request(
             "approval_id": approval_id,
             "gate": gate,
             "tier": tier,
-            "packet_ref": exported.artifact.id,
+            "packet_ref": packet_ref,
+            "packet_view": view,
+            "audit_export_ref": exported.artifact.id,
             "evidence_hash": evidence_hash,
             "policy_version": table.policy_version,
         },
@@ -279,7 +324,7 @@ def request(
         tier=tier,
         evidence_hash=evidence_hash,
         policy_version=table.policy_version,
-        packet_ref=exported.artifact.id,
+        packet_ref=packet_ref,
         requested_at=requested_at,
         event_seq=event.seq,
     )
@@ -298,6 +343,9 @@ def decide(
     current_policy_version: str,
     surface: str = "cli",
     override_of: str | None = None,
+    view: str | None = None,
+    review_ref: str | None = None,
+    override_review_ref: str | None = None,
 ) -> DecideResult:
     """Record the human decision. Terminal: a second decision on the row is a ``conflict``.
 
@@ -308,9 +356,17 @@ def decide(
     - ``current_policy_version`` is required, not optional (a caller cannot switch the check off);
     - an ``approve`` recomputes the **current** evidence digest: the shown hash must match the row
       *and* the evidence must not have moved since the request;
-    - an ``approve`` on a ``code_review`` (RSK3) change gate is refused until a review can be
-      recorded (AM-002 §4/§5): at E0 the only path is the recorded ``reviewer_unavailable`` → RQ-11;
+    - **AM-002 §4/§5**: the decision stores the ``view`` it was taken on (default
+      ``coding_reviewer``) and the ``review_ref`` of the review it rested on; a ``code_review``
+      change with no recorded review is refused an approve, and a recorded ``block`` is binding
+      until the owner disposes of it — ``reject``/``request_change``, or ``approve`` with
+      ``override_review_ref`` set and a one-line reason (FR-REV-06);
     - ``spent_minutes`` is required: it is the human-minute ledger's only source (TH-01).
+
+    ``override_of`` keeps its data-model §3.6 meaning (the approval this decision reverses, the
+    disagreement metric's input). AM-002's "``override_of = review_ref``" is stored in
+    ``override_review_ref`` because ``override_of`` is a foreign key to ``approval`` — see
+    ``docs/e1.6-report-and-accept.md`` §2 for the reading.
     """
     if conn.autocommit:
         raise Refusal(
@@ -323,6 +379,13 @@ def decide(
             PROTOCOL,
             f"surface {surface!r} cannot carry a decision: a decision needs a diff-capable surface "
             f"({', '.join(DECISION_SURFACES)}; FR-HIT-07)",
+        )
+    resolved_view = view if view is not None else DEFAULT_VIEW
+    if resolved_view not in REVIEW_VIEWS:
+        raise Refusal(
+            PROTOCOL,
+            f"view {resolved_view!r} is not one of {', '.join(REVIEW_VIEWS)}: a decision records the "
+            "view it was taken on (AM-002 §4)",
         )
     if not isinstance(reason, str) or not reason.strip():
         raise Refusal(PROTOCOL, "a decision requires a one-line reason (FR-HIT-01)")
@@ -394,6 +457,13 @@ def decide(
                     "silence holds the task parked"
                 ),
             )
+    # AM-002 §4/§5: the review this decision rests on. For the change gate the platform resolves it
+    # from the store (the task's most recent recorded review) unless the caller names one; a named
+    # review must belong to the task. A `block` is binding until the owner disposes of it.
+    recorded_review: review.ReviewRecord | None = None
+    if row["gate"] in ("change", "merge"):
+        recorded_review = resolve_review(conn, row["task_id"], review_ref=review_ref)
+        review_ref = recorded_review.findings_ref if recorded_review is not None else None
     if decision in ("approve", "request_change"):
         if row["invalidated_by"]:
             raise Refusal(
@@ -419,16 +489,42 @@ def decide(
                 "an RSK4 task is out of scope in v1: no approval can be given (matrix §5.1–§5.2)",
                 detail="A6a/A6b at RSK4 are ✖; RSK4 work does not run in the first release",
             )
-        if row["gate"] == "change" and (
-            task["risk_tier"] == "RSK3" or task["risk_escalated_by"] is not None
+        if row["gate"] == "change" and _required_review_tier(task) == "code_review":
+            if recorded_review is None:
+                raise Refusal(
+                    CONFLICT,
+                    "a code_review change cannot be approved: no review is recorded",
+                    detail=(
+                        "AM-002 §5: the tier's required review must be recorded with verdict ≠ block, "
+                        "or the owner disposes of a block; at E1 no reviewer-mode configuration "
+                        "exists, so the path is the owner's recorded reviewer_unavailable act (RQ-11)"
+                    ),
+                )
+            if recorded_review.verdict == "block" and override_review_ref is None:
+                raise Refusal(
+                    CONFLICT,
+                    "a code_review change cannot be approved while its review blocks",
+                    detail=(
+                        f"the recorded review {recorded_review.findings_ref} has verdict `block`; "
+                        "AM-002 §5: reject or request_change, or approve with override_review_ref = "
+                        f"{recorded_review.findings_ref} and a one-line reason (FR-REV-06)"
+                    ),
+                )
+        elif (
+            row["gate"] == "change"
+            and recorded_review is not None
+            and recorded_review.verdict == "block"
+            and override_review_ref is None
         ):
+            # AM-001 §6.6: where the tier screens (second_model), a binding P1/P2 finding must be
+            # dispositioned before acceptance — and a `block` is binding until it is.
             raise Refusal(
                 CONFLICT,
-                "a code_review change cannot be approved: the review record is E2.1's",
+                "the recorded review blocks this change: an approve needs the owner's disposition",
                 detail=(
-                    "AM-002 §4/§5: RSK3, RSK4 and every fail-up (risk_escalated_by) change needs a "
-                    "recorded review; at E0 the only path is the owner's reviewer_unavailable act, "
-                    "which records RQ-11"
+                    f"review {recorded_review.findings_ref} has verdict `block` with "
+                    f"{len(recorded_review.gating_findings)} binding finding(s); AM-002 §5: reject or "
+                    "request_change, or approve with override_review_ref set and a one-line reason"
                 ),
             )
 
@@ -437,7 +533,9 @@ def decide(
         """
         UPDATE approval
            SET decided_at = %(at)s, decided_by = %(by)s, decision = %(decision)s, reason = %(reason)s,
-               spent_minutes = %(minutes)s, surface = %(surface)s, override_of = %(override)s
+               spent_minutes = %(minutes)s, surface = %(surface)s, override_of = %(override)s,
+               view = %(view)s, review_ref = %(review_ref)s,
+               override_review_ref = %(override_review)s
          WHERE id = %(id)s
         """,
         {
@@ -448,6 +546,9 @@ def decide(
             "minutes": spent_minutes,
             "surface": surface,
             "override": override_of,
+            "view": resolved_view,
+            "review_ref": review_ref,
+            "override_review": override_review_ref,
             "id": approval_id,
         },
     )
@@ -458,7 +559,12 @@ def decide(
         "reason": reason.strip(),
         "spent_minutes": spent_minutes,
         "surface": surface,
+        "view": resolved_view,
     }
+    if review_ref:
+        payload["review_ref"] = review_ref
+    if override_review_ref:
+        payload["override_review_ref"] = override_review_ref
     if override_of:
         payload["override_of"] = override_of
     event = eventlog.append(
@@ -481,7 +587,58 @@ def decide(
         surface=surface,
         override_of=override_of,
         event_seq=event.seq,
+        view=resolved_view,
+        review_ref=review_ref,
+        override_review_ref=override_review_ref,
     )
+
+
+def resolve_review(
+    conn: psycopg.Connection, task_id: str, *, review_ref: str | None = None
+) -> review.ReviewRecord | None:
+    """The review a decision rests on: the named record, or the task's most recent one.
+
+    A named reference must be a review record **of this task** — a decision cannot name someone
+    else's review. ``None`` means no review is recorded, which the gate must handle explicitly
+    (AM-002 §5) rather than treating as an approval.
+    """
+    if review_ref is not None:
+        if not isinstance(review_ref, str) or not review_ref.strip():
+            raise Refusal(PROTOCOL, "review_ref must be a review artifact id or absent")
+        record = review.get(conn, review_ref.strip())
+        if record.task_id != task_id:
+            raise Refusal(
+                CONFLICT,
+                f"review {review_ref} belongs to task {record.task_id}, not to {task_id}",
+            )
+        return record
+    return review.latest(conn, task_id)
+
+
+def _required_review_tier(task: dict[str, Any]) -> str:
+    """The static half of the tier (AM-001 §6.6): RSK3+/fail-up reads the code for authority."""
+    return review.required_tier(task, diff=None).tier
+
+
+def approval_present(
+    conn: psycopg.Connection, task_id: str, *, gate: str, table: PolicyTable
+) -> bool:
+    """Is a **valid** approval recorded for ``(task_id, gate)``? The orchestrator's resolution.
+
+    The policy engine stays pure: it never reads the store. A caller that needs the
+    ``approval_present`` flag asks this function instead of supplying ``True`` — the E0 review's
+    second carry, and the reason ``steerme policy check`` no longer has a ``--approval-present``
+    flag. Validity is ``check()``'s: a decided ``approve``, not invalidated, with the current
+    evidence digest and policy version.
+    """
+    row = conn.execute(
+        "SELECT id FROM approval WHERE task_id = %s AND gate = %s AND decision = 'approve' "
+        "ORDER BY decided_at DESC, id DESC LIMIT 1",
+        (task_id, gate),
+    ).fetchone()
+    if row is None:
+        return False
+    return check(conn, row["id"], table=table).valid
 
 
 def invalidate(
