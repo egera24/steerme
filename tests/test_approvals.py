@@ -510,3 +510,130 @@ def test_a_retier_raises_the_tier_and_records_the_trigger(app_conn, owner_conn, 
         CONFLICT,
         lambda: tasks.retier(app_conn, "T-000400", tier="RSK1", trigger="a lower tier"),
     )
+
+
+# --- S33: the risky-tier approvals the review found open ---------------------
+
+
+def test_an_rsk4_change_cannot_be_approved(app_conn, owner_conn, table, aut_home):
+    """RSK4 is out of scope in v1 (matrix §5.1–§5.2); a fail-up to it must not open a gate."""
+    seed_task(
+        owner_conn, task_id="T-000700", state="parked", park_reason="approval", risk_tier="RSK2"
+    )
+    owner_conn.commit()
+    tasks.retier(app_conn, "T-000700", tier="RSK4", trigger="the diff adds an irreversible deploy")
+    requested = approvals.request(app_conn, "T-000700", "change", table=table)
+    app_conn.commit()
+    refusal = assert_refusal(
+        CONFLICT,
+        lambda: decide(
+            app_conn,
+            requested.approval_id,
+            table=table,
+            actor=OWNER,
+            decision="approve",
+            reason="out of scope",
+            shown_evidence_hash=requested.evidence_hash,
+            shown_policy_version=requested.policy_version,
+        ),
+    )
+    assert "RSK4" in refusal.message
+
+
+def test_a_fail_up_change_needs_a_review_even_below_rsk3(app_conn, owner_conn, table, aut_home):
+    """AM-001 §6.6: any diff that trips a fail-up is a code_review, not only the RSK3 tier."""
+    seed_task(
+        owner_conn, task_id="T-000701", state="parked", park_reason="approval", risk_tier="RSK1"
+    )
+    owner_conn.commit()
+    tasks.retier(app_conn, "T-000701", tier="RSK2", trigger="the diff touches auth/")
+    requested = approvals.request(app_conn, "T-000701", "change", table=table)
+    app_conn.commit()
+    refusal = assert_refusal(
+        CONFLICT,
+        lambda: decide(
+            app_conn,
+            requested.approval_id,
+            table=table,
+            actor=OWNER,
+            decision="approve",
+            reason="looks fine",
+            shown_evidence_hash=requested.evidence_hash,
+            shown_policy_version=requested.policy_version,
+        ),
+    )
+    assert "code_review" in refusal.message
+
+
+def test_a_closed_task_makes_the_approval_invalid(app_conn, table, task, aut_home):
+    from steerme import lifecycle
+
+    requested, _ = decided(app_conn, table)
+    lifecycle.perform(
+        app_conn, task, "T-23", actor="system", reason="the environment failed", worktree="none"
+    )
+    app_conn.commit()
+    result = approvals.check(app_conn, requested.approval_id, table=table)
+    assert not result.valid
+    assert any("closed" in reason for reason in result.reasons)
+
+
+def test_request_change_is_refused_on_an_invalidated_approval(app_conn, table, task):
+    requested = approvals.request(app_conn, task, "change", table=table)
+    app_conn.commit()
+    approvals.invalidate(app_conn, requested.approval_id, cause="diff_change")
+    app_conn.commit()
+    assert_refusal(
+        CONFLICT,
+        lambda: decide(
+            app_conn,
+            requested.approval_id,
+            table=table,
+            actor=OWNER,
+            decision="request_change",
+            reason="please fix the test",
+            shown_evidence_hash=requested.evidence_hash,
+            shown_policy_version=requested.policy_version,
+        ),
+    )
+
+
+def test_reviewer_unavailable_requires_the_open_change_gate(app_conn, owner_conn, aut_home):
+    _rsk3_parked(owner_conn)
+    refusal = assert_refusal(
+        CONFLICT,
+        lambda: approvals.reviewer_unavailable(
+            app_conn, "T-000300", reviewer_mode="owner", reason="no review"
+        ),
+    )
+    assert "open change approval" in refusal.message
+
+
+def test_reviewer_unavailable_disposes_of_the_open_gate(app_conn, owner_conn, table, aut_home):
+    _rsk3_parked(owner_conn)
+    requested = approvals.request(app_conn, "T-000300", "change", table=table)
+    app_conn.commit()
+    approvals.reviewer_unavailable(
+        app_conn, "T-000300", reviewer_mode="absent", reason="no review can be served"
+    )
+    app_conn.commit()
+    row = app_conn.execute(
+        "SELECT decision FROM approval WHERE id = %s", (requested.approval_id,)
+    ).fetchone()
+    assert row["decision"] == "stop"
+    assert approvals.list_approvals(app_conn, state="open") == []
+
+
+def test_an_invalid_actor_is_refused_not_rewritten(app_conn, table, task):
+    assert_refusal(
+        PROTOCOL,
+        lambda: approvals.request(app_conn, task, "change", table=table, requested_by="agent:"),
+    )
+    requested = approvals.request(app_conn, task, "change", table=table)
+    app_conn.commit()
+    assert_refusal(
+        PROTOCOL,
+        lambda: approvals.invalidate(
+            app_conn, requested.approval_id, cause="diff_change", actor="nobody"
+        ),
+    )

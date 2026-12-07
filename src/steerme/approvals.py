@@ -204,6 +204,12 @@ def request(
         )
     if gate not in GATES:
         raise Refusal(PROTOCOL, f"gate {gate!r} is not one of {', '.join(GATES)}")
+    if not _valid_actor(requested_by):
+        raise Refusal(
+            PROTOCOL,
+            f"requested_by {requested_by!r} is not system, operator, human:<id>, agent:<role> or "
+            "external:<service>",
+        )
     task = conn.execute("SELECT * FROM task WHERE id = %s FOR UPDATE", (task_id,)).fetchone()
     if task is None:
         raise Refusal(CONFLICT, f"task {task_id} does not exist")
@@ -254,7 +260,7 @@ def request(
     event = eventlog.append(
         conn,
         type="approval.requested",
-        actor=requested_by if _valid_actor(requested_by) else "system",
+        actor=requested_by,
         data_class=task["data_class"],
         task_id=task_id,
         payload={
@@ -333,19 +339,33 @@ def decide(
             "spent_minutes is required and cannot be negative: it is the human-minute ledger (TH-01)",
         )
 
+    # Lock order: the task first, then the approval row — the same order `request()` and every
+    # task mutator use. Locking the approval first and reading the task unlocked let a concurrent
+    # retier/close commit between the read and the decision (the E0 review's finding).
+    probe = conn.execute(
+        "SELECT task_id FROM approval WHERE id = %s", (approval_id,)
+    ).fetchone()
+    if probe is None:
+        raise Refusal(CONFLICT, f"approval {approval_id} does not exist")
+    task = conn.execute(
+        "SELECT * FROM task WHERE id = %s FOR UPDATE", (probe["task_id"],)
+    ).fetchone()
+    if task is None:
+        raise Refusal(CONFLICT, f"task {probe['task_id']} does not exist")
     row = conn.execute(
         "SELECT * FROM approval WHERE id = %s FOR UPDATE", (approval_id,)
     ).fetchone()
     if row is None:
         raise Refusal(CONFLICT, f"approval {approval_id} does not exist")
+    if row["task_id"] != task["id"]:
+        raise Refusal(
+            CONFLICT, f"approval {approval_id} does not belong to task {task['id']}"
+        )
     if row["decision"] is not None:
         raise Refusal(
             CONFLICT,
             f"approval {approval_id} was already decided ({row['decision']}); an approval row is terminal",
         )
-    task = conn.execute("SELECT * FROM task WHERE id = %s", (row["task_id"],)).fetchone()
-    if task is None:
-        raise Refusal(CONFLICT, f"task {row['task_id']} does not exist")
     if task["state"] == "closed":
         raise Refusal(
             CONFLICT,
@@ -364,7 +384,7 @@ def decide(
             f"shown_policy_version {shown_policy_version} is not the request's {row['policy_version']}",
         )
     if current_policy_version != row["policy_version"]:
-        if decision == "approve":
+        if decision in ("approve", "request_change"):
             raise Refusal(
                 CONFLICT,
                 f"the policy version moved on ({row['policy_version']} -> {current_policy_version}); "
@@ -374,11 +394,12 @@ def decide(
                     "silence holds the task parked"
                 ),
             )
-    if decision == "approve":
+    if decision in ("approve", "request_change"):
         if row["invalidated_by"]:
             raise Refusal(
                 CONFLICT,
-                f"approval {approval_id} was invalidated by {row['invalidated_by']}; it cannot be approved",
+                f"approval {approval_id} was invalidated by {row['invalidated_by']}; it cannot be "
+                "approved or moved to request_change",
                 detail="a stale approval is never reused: re-request a new row",
             )
         current_evidence = audit.approval_evidence_hash(conn, row["task_id"])
@@ -391,13 +412,23 @@ def decide(
                     "invalidate it and re-request (T-19)"
                 ),
             )
-        if task["risk_tier"] == "RSK3" and row["gate"] == "change":
+    if decision == "approve":
+        if task["risk_tier"] == "RSK4":
             raise Refusal(
                 CONFLICT,
-                "a code_review (RSK3) change cannot be approved: the review record is E2.1's",
+                "an RSK4 task is out of scope in v1: no approval can be given (matrix §5.1–§5.2)",
+                detail="A6a/A6b at RSK4 are ✖; RSK4 work does not run in the first release",
+            )
+        if row["gate"] == "change" and (
+            task["risk_tier"] == "RSK3" or task["risk_escalated_by"] is not None
+        ):
+            raise Refusal(
+                CONFLICT,
+                "a code_review change cannot be approved: the review record is E2.1's",
                 detail=(
-                    "AM-002 §4/§5: the tier blocks on a recorded review; at E0 the only path is the "
-                    "owner's reviewer_unavailable act, which records RQ-11"
+                    "AM-002 §4/§5: RSK3, RSK4 and every fail-up (risk_escalated_by) change needs a "
+                    "recorded review; at E0 the only path is the owner's reviewer_unavailable act, "
+                    "which records RQ-11"
                 ),
             )
 
@@ -466,7 +497,16 @@ def invalidate(
         raise Refusal(CONFLICT, "an invalidation must run inside a transaction")
     if cause not in CAUSES:
         raise Refusal(PROTOCOL, f"cause {cause!r} is not one of {', '.join(CAUSES)}")
-    row = _row(conn, approval_id)
+    if not _valid_actor(actor):
+        raise Refusal(
+            PROTOCOL,
+            f"actor {actor!r} is not system, operator, human:<id>, agent:<role> or external:<service>",
+        )
+    row = conn.execute(
+        "SELECT * FROM approval WHERE id = %s FOR UPDATE", (approval_id,)
+    ).fetchone()
+    if row is None:
+        raise Refusal(CONFLICT, f"approval {approval_id} does not exist")
     field_name = "policy_version" if cause == "policy_change" else "evidence_hash"
     old_value = row["policy_version"] if field_name == "policy_version" else row["evidence_hash"]
     if row["invalidated_by"] is not None:
@@ -485,7 +525,7 @@ def invalidate(
     event = eventlog.append(
         conn,
         type="approval.invalidated",
-        actor=actor if _valid_actor(actor) else "system",
+        actor=actor,
         data_class=task["data_class"] if task else "internal",
         task_id=row["task_id"],
         payload={
@@ -532,6 +572,11 @@ def check(
         ),
     )
     reasons: list[str] = []
+    task_open = task is not None and task["state"] != "closed"
+    if task is None:
+        reasons.append("the task does not exist")
+    elif task["state"] == "closed":
+        reasons.append("the task is closed (terminal): the approval has no action to authorise")
     if row["decision"] is None:
         reasons.append("undecided: silence holds the task; nothing proceeds (FR-HIT-09)")
     elif row["decision"] != "approve":
@@ -549,6 +594,7 @@ def check(
         and row["invalidated_by"] is None
         and evidence_current
         and policy_current
+        and task_open
     )
     return CheckResult(
         approval_id=approval_id,
@@ -637,8 +683,40 @@ def reviewer_unavailable(
             + (f" ({task['park_reason']})" if task["park_reason"] else "")
             + "; the gate-side RQ-11 path applies to a task parked at the change gate",
         )
+    # The act replaces the open change gate: AM-002 §3 is "at the change gate", so the gate must be
+    # open, and a task may not close with an undecided approval left behind (the E0 review's
+    # finding). Disposing the row as `stop` is the documented way to end a gate that cannot be
+    # served; the task then closes `refused` below.
+    open_row = conn.execute(
+        "SELECT * FROM approval WHERE task_id = %s AND gate = 'change' AND decision IS NULL "
+        "ORDER BY id LIMIT 1 FOR UPDATE",
+        (task_id,),
+    ).fetchone()
+    if open_row is None:
+        raise Refusal(
+            CONFLICT,
+            f"task {task_id} is parked at the approval gate but has no open change approval",
+            detail=(
+                "open the change gate first (steerme approval request), then record the "
+                "reviewer_unavailable act"
+            ),
+        )
     unblock = what_would_unblock or (
         "an eligible reviewer lane, the owner's own review, or a switch to agent mode (AM-002 §3)"
+    )
+    # End the open gate as a recorded stop before the task closes: no undecided row survives a
+    # terminal task (state-machine §4 T-20; one open row per gate).
+    decide(
+        conn,
+        open_row["id"],
+        actor=actor,
+        decision="stop",
+        reason="reviewer_unavailable: the owner recorded that no review can be served (RQ-11)",
+        shown_evidence_hash=open_row["evidence_hash"],
+        shown_policy_version=open_row["policy_version"],
+        spent_minutes=0,
+        current_policy_version=open_row["policy_version"],
+        surface="cli",
     )
     record = {
         "code": RQ_11,
