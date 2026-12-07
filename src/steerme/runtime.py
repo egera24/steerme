@@ -75,6 +75,16 @@ ERROR_CLASSES = frozenset(
 #: ``cost_coverage`` (AM-003 §4). ``unmeasured`` is a value, never ``$0``.
 COST_COVERAGE = frozenset({"metered", "list_cost", "unmeasured"})
 
+#: Which error classes a **new attempt** may be spent on (``state-machine.md`` §6.1).
+#:
+#: The design states both halves: "step attempt: 2 for model, 3 for tool/network/gate" carries the
+#: retryable classes, and "non-retryable by construction: ``policy_denied``, ``protocol``, ``auth``,
+#: 4xx validation, ``not_run`` gates, ``approval_unavailable``, ``ambiguous_effect``" names the rest.
+#: ``unknown`` is deliberately **not** retryable: retrying an unclassified failure is a guess, and the
+#: budget exists to stop guessing. A cap stop is not an error at all, so it is never retried.
+RETRYABLE_ERROR_CLASSES = frozenset({"model", "quota", "tool", "process_died", "timeout"})
+NON_RETRYABLE_ERROR_CLASSES = ERROR_CLASSES - RETRYABLE_ERROR_CLASSES
+
 #: AM-003 §2's candidate defaults. A default here is a candidate, not a measurement.
 DEFAULT_MAX_TURNS = 40
 DEFAULT_NO_PROGRESS_TURNS = 10

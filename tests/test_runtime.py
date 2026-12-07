@@ -272,7 +272,7 @@ def test_the_cumulative_token_cap_stops_the_attempt(app_conn, tmp_path):
     assert outcome.cumulative_tokens == 55_000
 
 
-def test_an_error_event_marks_the_attempt_failed(app_conn, tmp_path):
+def test_an_error_event_marks_the_attempt_failed_with_the_right_retryability(app_conn, tmp_path):
     behaviour = runtime.FakeBehaviour(events=(runtime.RuntimeEvent(kind="turn_started"),), error="auth")
 
     outcome = claim_and_run(app_conn, behaviour=behaviour, tmp_path=tmp_path)
@@ -281,6 +281,70 @@ def test_an_error_event_marks_the_attempt_failed(app_conn, tmp_path):
     assert outcome.error_class == "auth"
     row = app_conn.execute("SELECT error_class FROM attempt WHERE id = %s", (outcome.attempt_id,)).fetchone()
     assert row["error_class"] == "auth"
+
+
+@pytest.mark.parametrize(
+    ("error_class", "expected"),
+    (("quota", True), ("model", True), ("tool", True), ("auth", False), ("unknown", False)),
+)
+def test_retryability_follows_the_error_class(app_conn, tmp_path, error_class, expected):
+    """state-machine.md §6.1: transient classes may be retried; auth, protocol and unknown never."""
+    outcome = claim_and_run(
+        app_conn,
+        behaviour=runtime.FakeBehaviour(
+            events=(runtime.RuntimeEvent(kind="turn_started"),), error=error_class
+        ),
+        tmp_path=tmp_path,
+    )
+
+    row = app_conn.execute(
+        "SELECT retryable FROM attempt WHERE id = %s", (outcome.attempt_id,)
+    ).fetchone()
+    assert row["retryable"] is expected, f"{error_class}: expected retryable={expected}"
+
+
+def test_a_cap_stop_is_never_retryable(app_conn, tmp_path):
+    outcome = claim_and_run(
+        app_conn,
+        behaviour=runtime.FakeBehaviour(finishes=False, stops_on_interrupt=True, process="hang"),
+        tmp_path=tmp_path,
+        budget_obj=budget(wall_s=1.0, max_turns=10_000),
+    )
+
+    row = app_conn.execute(
+        "SELECT retryable, error_class FROM attempt WHERE id = %s", (outcome.attempt_id,)
+    ).fetchone()
+    assert row["retryable"] is False
+    assert row["error_class"] == "timeout"
+
+
+def test_the_harness_error_text_is_classified_into_the_taxonomy():
+    cases = {
+        "429 Too Many Requests": "quota",
+        "rate limit exceeded, retrying": "quota",
+        "401 Unauthorized": "auth",
+        "Invalid API key provided": "auth",
+        "404 model not found": "model",
+        "500 Internal Server Error": "model",
+        "529 overloaded": "model",
+        "400 invalid request": "protocol",
+        "request timed out": "timeout",
+        "something odd happened": "unknown",
+    }
+    for text, expected in cases.items():
+        assert claude_code.classify_error(text) == expected, f"{text!r}: got {claude_code.classify_error(text)}"
+
+
+def test_a_rate_limited_result_line_becomes_a_quota_error():
+    events = claude_code.parse_stream_line(
+        json.dumps(
+            {"type": "result", "is_error": True, "subtype": "error_max_turns",
+             "result": "429 Too Many Requests"}
+        ),
+        session_id="s",
+    )
+    assert events[0].kind == "error"
+    assert events[0].error_class == "quota"
 
 
 def test_the_error_signature_is_deterministic_and_order_insensitive():

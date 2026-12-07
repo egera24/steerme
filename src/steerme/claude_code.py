@@ -237,15 +237,72 @@ def parse_stream_line(line: str, *, session_id: str = "") -> list[RuntimeEvent]:
             cost_source="claude-code:total_cost_usd" if isinstance(cost, (int, float)) else None,
         )
         if payload.get("is_error"):
+            detail = " ".join(
+                str(payload.get(key) or "")
+                for key in ("subtype", "result", "error", "message")
+            )
             error = RuntimeEvent(
                 kind="error",
                 session_ref=session_id,
-                error_class="unknown",
-                text=str(payload.get("subtype") or payload.get("result") or ""),
+                error_class=classify_error(detail),
+                text=detail.strip()[:500],
             )
             return [error, event]
         return [event]
+    if kind in ("error", "stream_error"):
+        detail = " ".join(
+            str(payload.get(key) or "") for key in ("error", "message", "subtype", "result")
+        )
+        return [
+            RuntimeEvent(
+                kind="error",
+                session_ref=session_id,
+                error_class=classify_error(detail),
+                text=detail.strip()[:500],
+            )
+        ]
     return [RuntimeEvent(kind="text_delta", session_ref=session_id, text=text)]
+
+
+def classify_error(text: str) -> str:
+    """Map the harness's own error text to the shared taxonomy (``interfaces.md`` §1.2).
+
+    The harness reports HTTP and provider failures as prose, so the **platform** does the mapping and
+    records one ``error_class``: a 429 is ``quota``, a 401/403 is ``auth``, a 404 is ``model`` (the
+    model or endpoint is not there), a 400/422 is ``protocol``, a 5xx is ``model``, and anything else
+    stays ``unknown`` — which is **not** retryable, because retrying an unclassified failure is a
+    guess (``state-machine.md`` §6.1). Claude Code retries some of these internally (EXP-016: 8
+    retries of a 500 in 90 s); the platform neither relies on that nor adds a second retry on top —
+    it classifies what it received and its own retry layer (E1.4) decides.
+    """
+    lowered = (text or "").lower()
+    if not lowered:
+        return "unknown"
+    if "429" in lowered or "rate limit" in lowered or "too many requests" in lowered or "quota" in lowered:
+        return "quota"
+    if (
+        "401" in lowered
+        or "403" in lowered
+        or "unauthor" in lowered
+        or "invalid api key" in lowered
+        or "authentication" in lowered
+        or "logged out" in lowered
+        or "login" in lowered
+    ):
+        return "auth"
+    if "404" in lowered or "not found" in lowered:
+        return "model"
+    if any(code in lowered for code in ("500", "502", "503", "504", "529")):
+        return "model"
+    if any(code in lowered for code in ("400", "422")) or "invalid request" in lowered:
+        return "protocol"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
+    if "overloaded" in lowered or "capacity" in lowered:
+        return "model"
+    if "context" in lowered and ("length" in lowered or "window" in lowered or "too long" in lowered):
+        return "model"
+    return "unknown"
 
 
 @dataclass
@@ -450,5 +507,6 @@ __all__ = [
     "PERMISSION_MODES",
     "build_argv",
     "build_env",
+    "classify_error",
     "parse_stream_line",
 ]

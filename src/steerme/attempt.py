@@ -40,7 +40,15 @@ from psycopg.types.json import Jsonb
 from . import artifacts, eventlog
 from .canonical import canonical_json_bytes
 from .refusal import CONFLICT, PROTOCOL, Refusal
-from .runtime import Budget, Capabilities, CodingRuntime, RuntimeEvent, SessionRef, StartRequest
+from .runtime import (
+    RETRYABLE_ERROR_CLASSES,
+    Budget,
+    Capabilities,
+    CodingRuntime,
+    RuntimeEvent,
+    SessionRef,
+    StartRequest,
+)
 
 #: The stop reasons an attempt carries (AM-003 §2's vocabulary).
 STOPPED_AT_CAP = "stopped_at_cap"
@@ -391,7 +399,10 @@ def run_attempt(
         {
             "exit": exit_code,
             "error": error_class,
-            "retryable": stop_reason in (STOPPED_AT_CAP, FAILED),
+            # `state-machine.md` §6.1: a failed attempt may be spent again only for a transient class;
+            # `auth`, `protocol`, `policy_denied`, `unknown` and the rest are not retryable, and a cap
+            # stop is a decision, not an error.
+            "retryable": stop_reason == FAILED and error_class in RETRYABLE_ERROR_CLASSES,
             "ref": artifact.id,
             "id": claim.attempt_id,
         },
