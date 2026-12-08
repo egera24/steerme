@@ -61,7 +61,10 @@ uv run steerme task repair-state T-000001                # E1.4: the derived num
 uv run steerme task repair T-000001 --note "V4 failed"   # T-11/T-22: repair, spend a funded cycle, or park ESC-02
 uv run steerme task request-change T-000001 --approval P-000001-01 --reason "…"   # T-13; after ESC-02 it funds one cycle
 uv run steerme packet refresh T-000001 --reason "page defect"   # AM-004 §5: re-render, withdraw, re-open — same evidence
-uv run pytest                                              # 420 tests, behaviour against the real store
+uv run steerme plan check T-000001 --file plan.json      # E1.3: validate the typed plan against the ACs (records nothing)
+uv run steerme plan record T-000001 --file plan.json     # record it; an RSK3+ plan holds the `plan` checkpoint
+uv run steerme plan resume T-000001                      # T-08: continue once the plan checkpoint approved
+uv run pytest                                              # 435 tests, behaviour against the real store
 ```
 
 A good start prints the versions it loaded:

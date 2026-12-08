@@ -26,7 +26,7 @@ from typing import Callable
 
 import psycopg
 
-from . import approvals, artifacts, attempt, audit, claude_code, config as config_module, db, drill, paths, policy, startup, tasks
+from . import approvals, artifacts, attempt, audit, claude_code, config as config_module, db, drill, paths, plan as plan_module, policy, startup, tasks
 from . import accept, decline, packet, repairs, report, review
 from . import migrate as migrations_module
 from . import runtime, verify, workspace
@@ -269,6 +269,121 @@ def cmd_intake_file(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     return 1 if failures else 0
+
+
+def _read_plan_file(path: Path) -> Any:
+    """The supplied typed plan, as JSON. A file that is not JSON is refused, never guessed at."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise Refusal(PROTOCOL, f"the plan file {path} does not exist") from exc
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise Refusal(PROTOCOL, f"the plan file {path} is not readable JSON: {exc}") from exc
+
+
+def cmd_plan_check(args: argparse.Namespace) -> int:
+    """Validate a typed plan against the task's acceptance criteria; record nothing (E1.3)."""
+    conn = db.connect(db.app_dsn())
+    try:
+        document = plan_module.check(conn, args.task_id, _read_plan_file(args.file))
+        if args.json:
+            print(_json(document.as_payload()))
+            return 0
+        print(f"task          {document.task_id}")
+        print(f"valid         yes  (schema {document.schema_version})")
+        print(f"summary       {document.summary[:80]}")
+        print(f"steps         {len(document.steps)}  files {len(document.files)}")
+        for ac_id, check in document.ac_mapping.items():
+            print(f"  AC-{ac_id}: {check}")
+        print("status        nothing was recorded (this is a check)")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_plan_record(args: argparse.Namespace) -> int:
+    """Record one plan version and, for RSK3+, hold the plan checkpoint (E1.3: AC-E1-11/-12)."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = plan_module.record(
+            conn,
+            args.task_id,
+            _read_plan_file(args.file),
+            config=loaded,
+            table=table,
+            view=args.view,
+            actor=args.actor,
+            requested_by=args.requested_by,
+        )
+        conn.commit()
+        print(result.render())
+        if args.show and result.packet_ref:
+            print("")
+            print(packet.read(conn, result.packet_ref).rstrip())
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def cmd_plan_show(args: argparse.Namespace) -> int:
+    """The task's latest recorded plan, its AC map and its checkpoint's state."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        record = plan_module.current(conn, args.task_id, table=table)
+        if record is None:
+            print(f"status        no typed plan is recorded for {args.task_id}")
+            return 0
+        if args.json:
+            print(
+                _json(
+                    {
+                        "task": record.task_id,
+                        "plan_ref": record.plan_ref,
+                        "ac_mapping_ref": record.ac_mapping_ref,
+                        "schema_version": record.schema_version,
+                        "requires_approval": record.requires_approval,
+                        "approved": record.approved,
+                        "approval_id": record.approval_id,
+                        "approval_decision": record.approval_decision,
+                        "invalidated_by": record.invalidated_by,
+                        "document": record.document.as_payload(),
+                    }
+                )
+            )
+            return 0
+        print(record.render())
+        print(f"approved      {'yes' if record.approved else 'no'}")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_plan_resume(args: argparse.Namespace) -> int:
+    """T-08: the owner approved the RSK3 plan checkpoint; the run continues."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        record = plan_module.resume(conn, args.task_id, table=table, actor=args.actor)
+        conn.commit()
+        print(record.render())
+        print("transition    T-08  the task continues to implementation")
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def cmd_task_show(args: argparse.Namespace) -> int:
@@ -1535,6 +1650,37 @@ def _build_parser() -> argparse.ArgumentParser:
     packet_refresh.add_argument("--actor", default="system")
     packet_refresh.add_argument("--show", action="store_true", help="also print the re-rendered page")
     packet_refresh.set_defaults(handler=cmd_packet_refresh)
+
+    plan_parser = subparsers.add_parser("plan", help="the typed plan and its checkpoint (E1.3)")
+    plan_sub = plan_parser.add_subparsers(dest="plan_command", required=True)
+    plan_check = plan_sub.add_parser("check", help="validate a typed plan against the ACs; record nothing")
+    plan_check.add_argument("task_id")
+    plan_check.add_argument("--file", type=Path, required=True, help="the plan document (JSON)")
+    plan_check.add_argument("--json", action="store_true")
+    plan_check.set_defaults(handler=cmd_plan_check)
+    plan_record = plan_sub.add_parser(
+        "record", help="record one plan version; an RSK3+ plan holds the `plan` checkpoint"
+    )
+    _add_platform_args(plan_record)
+    plan_record.add_argument("task_id")
+    plan_record.add_argument("--file", type=Path, required=True, help="the plan document (JSON)")
+    plan_record.add_argument("--view", default="owner", choices=packet.VIEWS)
+    plan_record.add_argument("--requested-by", default="system")
+    plan_record.add_argument("--actor", default="agent:planner")
+    plan_record.add_argument("--show", action="store_true", help="also print the checkpoint page")
+    plan_record.set_defaults(handler=cmd_plan_record)
+    plan_show = plan_sub.add_parser("show", help="the latest plan, its AC map and the checkpoint state")
+    _add_platform_args(plan_show)
+    plan_show.add_argument("task_id")
+    plan_show.add_argument("--json", action="store_true")
+    plan_show.set_defaults(handler=cmd_plan_show)
+    plan_resume = plan_sub.add_parser(
+        "resume", help="T-08: continue once the plan checkpoint has approved the plan"
+    )
+    _add_platform_args(plan_resume)
+    plan_resume.add_argument("task_id")
+    plan_resume.add_argument("--actor", default="system")
+    plan_resume.set_defaults(handler=cmd_plan_resume)
 
     audit_parser = subparsers.add_parser("audit", help="the audit export")
     audit_sub = audit_parser.add_subparsers(dest="audit_command", required=True)

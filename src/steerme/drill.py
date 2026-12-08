@@ -36,7 +36,7 @@ from typing import Any
 
 import psycopg
 
-from . import audit, config as config_module, eventlog, lifecycle, policy, startup, tasks
+from . import audit, config as config_module, eventlog, lifecycle, plan, policy, startup, tasks
 from .artifacts import register as register_artifact
 from .canonical import canonical_json_bytes, canonical_timestamp
 from .paths import artifacts_dir
@@ -195,6 +195,9 @@ def claim_task(
     step_kind: str = "tool",
     step_label: str = STEP_LABEL,
     input_ref: str | None = None,
+    with_attempt: bool = True,
+    policy_action: str = "A3",
+    effect_tier: str | None = None,
 ) -> Claim | None:
     """T-06 plus one run row, one ``running`` step with a fence, and attempt 1.
 
@@ -203,10 +206,13 @@ def claim_task(
     engine** (A3 at the action's effect tier RSK1, with the task's data class and remaining budget),
     so a denied data class or a spent budget stops the claim instead of starting work.
 
-    **One claim path, two callers (S33 A4).** The E0.5 drill calls it with the defaults (``harness =
+    **One claim path, several callers (S33 A4).** The E0.5 drill calls it with the defaults (``harness =
     'none'``, no workspace); E1.2's adapter attempt calls it with the real harness, lane, model,
-    workspace and step, so the WIP cap, the A3 policy decision and the T-06 transition have exactly
-    one implementation. A third caller must extend this function, never copy it.
+    workspace and step; E1.3's plan stage calls it with ``with_attempt=False`` (a local, effect-free
+    computation produces the plan, so there is no adapter attempt to close); E1.4's repairs start a
+    new implement step through :func:`start_step` instead, because the task is already ``working``.
+    The WIP cap, the A3/A2 policy decision and the T-06 transition therefore have exactly one
+    implementation. A further caller must extend this function, never copy it.
     """
     if conn.autocommit:
         raise Refusal(CONFLICT, "the worker claims inside a transaction")
@@ -233,11 +239,16 @@ def claim_task(
     if row is None:
         return None
     task_id = row["id"]
+    if stage == "implement":
+        # FR-PLN-01/02's first-edit guard: an RSK2+ task needs its typed plan, an RSK3 one the plan
+        # checkpoint's approval, before a single edit is made.
+        plan.require_approved(conn, task_id, table=table)
     policy.decide(
         conn,
         policy.PolicyRequest(
-            action="A3",
-            effect_tier="RSK1",  # matrix rule 3: editing is RSK1 even for a higher-tier task
+            action=policy_action,
+            effect_tier=effect_tier
+            or ("RSK1" if policy_action == "A3" else row["risk_tier"]),
             actor="system",
             task_id=task_id,
             data_class=row["data_class"],
@@ -284,14 +295,18 @@ def claim_task(
         },
     )
     step_id = f"S-{task_id.removeprefix('T-')}-001"
+    # A stage entry that runs no model has no attempt to fence: its step is recorded `done` with
+    # attempt_count 0 (E1.3's plan stage is the first such caller).
+    step_state = "running" if with_attempt else "done"
     conn.execute(
         """
         INSERT INTO step (
             id, run_id, seq, stage, kind, label, state, attempt_count, lease_seq,
-            lease_expires_at, heartbeat_at, input_ref, started_at
+            lease_expires_at, heartbeat_at, input_ref, started_at, ended_at
         ) VALUES (
-            %(id)s, %(run)s, 1, %(stage)s, %(kind)s, %(label)s, 'running', 1, 1,
-            now() + %(lease)s * interval '1 second', now(), %(input)s, now()
+            %(id)s, %(run)s, 1, %(stage)s, %(kind)s, %(label)s, %(state)s, %(count)s, 1,
+            now() + %(lease)s * interval '1 second', now(), %(input)s, now(),
+            CASE WHEN %(state)s = 'done' THEN now() ELSE NULL END
         )
         """,
         {
@@ -300,24 +315,28 @@ def claim_task(
             "stage": stage,
             "kind": step_kind,
             "label": step_label,
+            "state": step_state,
+            "count": 1 if with_attempt else 0,
             "lease": lease_seconds,
             "input": input_ref or task["request_ref"],
         },
     )
-    attempt_id = f"A-{task_id.removeprefix('T-')}-01"
-    conn.execute(
-        """
-        INSERT INTO attempt (id, step_id, n, fencing_token, worker_id, started_at)
-        VALUES (%s, %s, 1, 1, %s, now())
-        """,
-        (attempt_id, step_id, worker_id),
-    )
+    attempt_id = ""
+    if with_attempt:
+        attempt_id = f"A-{task_id.removeprefix('T-')}-01"
+        conn.execute(
+            """
+            INSERT INTO attempt (id, step_id, n, fencing_token, worker_id, started_at)
+            VALUES (%s, %s, 1, 1, %s, now())
+            """,
+            (attempt_id, step_id, worker_id),
+        )
     return Claim(
         task_id=task_id,
         run_id=run_id,
         step_id=step_id,
         attempt_id=attempt_id,
-        attempt_n=1,
+        attempt_n=1 if with_attempt else 0,
         lease_seq=1,
         input_ref=task["request_ref"],
         data_class=task["data_class"],
@@ -434,6 +453,10 @@ def start_step(
         raise Refusal(CONFLICT, f"task {task_id} does not exist")
     if task["state"] == "closed":
         raise Refusal(CONFLICT, f"task {task_id} is closed ({task['outcome']}); no step runs on it")
+    if stage == "implement":
+        # The same first-edit guard the claim path applies (FR-PLN-01/02): a repair may not start on
+        # an RSK3 task whose plan checkpoint is not approved.
+        plan.require_approved(conn, task_id, table=table)
     open_approval = conn.execute(
         "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL "
         "AND invalidated_by IS NULL LIMIT 1",

@@ -131,6 +131,33 @@ TRANSITIONS: dict[str, Transition] = {
         "REV1 raised a binding blocker finding",
         "substantive repairs < 2, or a funded rework cycle (AM-004 §2)",
     ),
+    # E1.3's plan checkpoint (FR-PLN-02): the RSK3 plan is approved before the first edit, at its
+    # own `plan` gate; T-08 is the release once the owner has approved it.
+    "T-07": Transition(
+        "T-07",
+        ("working",),
+        "parked",
+        "plan checkpoint (RSK3) or the first-run gate",
+        "an undecided plan/first_run approval exists; no child process is running",
+        park_reasons=("approval",),
+    ),
+    "T-08": Transition(
+        "T-08",
+        ("parked",),
+        "working",
+        "approval decided approve on plan/first_run",
+        "a recorded approve on plan/first_run; the approval is not invalidated and the policy "
+        "version is current (the validity half is the caller's, like T-06/T-29)",
+    ),
+    # E1.3's invalidation: evidence or policy moved (a material plan change invalidates the plan
+    # approval), so the affected stage re-runs. The caller owns "which stage" and "was it invalid".
+    "T-19": Transition(
+        "T-19",
+        NON_TERMINAL_STATES,
+        "working",
+        "invalidation (evidence changed, policy version changed, material plan change)",
+        "an approval is invalid or the plan changed materially; the affected stage re-runs",
+    ),
     # T-06 is performed by `drill.claim_task`, which owns the WIP cap, the budget and the A3
     # policy decision before calling this function; the row's remaining guard (no open approval)
     # is enforced below. A second claim caller must reuse that path (S33 design gap).
@@ -224,8 +251,8 @@ def transition_row(transition_id: str) -> Transition:
         raise Refusal(
             CONFLICT,
             f"{transition_id} is not a transition of this build's state machine "
-            "(state-machine.md §4 names it; this build implements T-05, T-06, T-09, T-10, T-11, "
-            "T-13, T-17, T-18, T-21, T-22, T-23, T-24, T-29)",
+            "(state-machine.md §4 names it; this build implements T-05, T-06, T-07, T-08, T-09, "
+            "T-10, T-11, T-13, T-17, T-18, T-19, T-21, T-22, T-23, T-24, T-29)",
         )
     return entry
 
@@ -363,6 +390,34 @@ def _guard_packet(
                 f"packet {shown[:16]}… vs current {current[:16]}…; rebuild the packet so the owner "
                 "decides on what is there now"
             ),
+        )
+
+
+def _guard_checkpoint_gate(conn: psycopg.Connection, task_id: str, transition_id: str) -> None:
+    """T-07/T-08: the plan or first-run checkpoint is open, or its approval is recorded."""
+    if transition_id == "T-07":
+        row = conn.execute(
+            "SELECT id FROM approval WHERE task_id = %s AND gate IN ('plan', 'first_run') "
+            "AND decision IS NULL AND invalidated_by IS NULL LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            raise Refusal(
+                CONFLICT,
+                f"T-07's guard is not met: no undecided plan/first_run approval exists for {task_id}",
+                detail="the checkpoint parks on a gate; open it first (steerme plan record)",
+            )
+        return
+    row = conn.execute(
+        "SELECT id FROM approval WHERE task_id = %s AND gate IN ('plan', 'first_run') "
+        "AND decision = 'approve' ORDER BY decided_at DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        raise Refusal(
+            CONFLICT,
+            f"T-08's guard is not met: no recorded approve on plan/first_run for {task_id}",
+            detail="a checkpoint releases the run only on the owner's approve",
         )
 
 
@@ -586,6 +641,8 @@ def perform(
         _guard_failed_gate(conn, task_id)
     if transition_id == "T-22":
         _guard_blocked_review(conn, task_id)
+    if transition_id in ("T-07", "T-08"):
+        _guard_checkpoint_gate(conn, task_id, transition_id)
 
     conn.execute(
         """

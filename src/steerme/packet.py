@@ -40,7 +40,7 @@ from typing import Any
 
 import psycopg
 
-from . import artifacts, audit, repairs, review, taxonomy, verify, workspace
+from . import artifacts, audit, plan, repairs, review, taxonomy, verify, workspace
 from .canonical import canonical_json_bytes, canonical_timestamp
 from .refusal import CONFLICT, PROTOCOL, Refusal
 
@@ -59,7 +59,6 @@ PACKET_MAX_COLUMNS = 100
 
 #: What §8.1 asks for and E1 cannot produce, with the phase that owns it (brief §7.1).
 OMITTED: tuple[tuple[str, str], ...] = (
-    ("the typed plan for RSK2+ (packet §8.1.2)", "E1.3 is not built; the packet says so instead of inventing one"),
     ("the test diff in full (packet §8.1.5)", "the view carries both diff refs and the file/size lines; the bytes are one command away"),
     ("finding dispositions beyond the review block", "dispositions are E2.1's; the packet shows the review's verdict and the gating findings"),
     ("sampling and canary (§8.1.10)", "sampling is off until the baseline and 50 reviewed changes (D-017); no canary ran"),
@@ -316,6 +315,55 @@ def _review_section(
     }
 
 
+def _plan_section(
+    conn: psycopg.Connection, task: dict[str, Any], criteria: list[dict[str, Any]], *, gate: str = "change"
+) -> dict[str, Any]:
+    """§8.1.2's typed plan (E1.3): the recorded document, its AC map and the checkpoint's state."""
+    record = plan.latest(conn, task["id"])
+    if record is None:
+        return {
+            "recorded": False,
+            "required": str(task["risk_tier"]) in plan.PLAN_REQUIRED_TIERS,
+            "ref": None,
+            "steps": 0,
+            "mapped": 0,
+            "criteria": len(criteria),
+            "checkpoint": "no typed plan is recorded",
+        }
+    row = plan.gate_row(conn, task["id"])
+    if record.requires_approval:
+        if row is None:
+            checkpoint = (
+                "this page opens the plan checkpoint"
+                if gate == plan.PLAN_GATE
+                else "checkpoint required, no gate is open"
+            )
+        elif row["invalidated_by"]:
+            checkpoint = f"{row['id']} invalidated ({row['invalidated_by']})"
+        elif row["decision"] is None:
+            checkpoint = f"{row['id']} undecided (silence holds)"
+        else:
+            checkpoint = f"{row['id']} {row['decision']}"
+    else:
+        checkpoint = "RSK2: bundled with this change gate"
+    return {
+        "recorded": True,
+        "required": str(task["risk_tier"]) in plan.PLAN_REQUIRED_TIERS,
+        "ref": record.plan_ref,
+        "ac_mapping_ref": record.ac_mapping_ref,
+        "schema_version": record.schema_version,
+        "sha256": record.sha256,
+        "steps": record.step_count,
+        "files": list(record.document.files),
+        "summary": record.document.summary,
+        "mapped": len(record.document.ac_mapping),
+        "criteria": len(criteria),
+        "requires_approval": record.requires_approval,
+        "checkpoint": checkpoint,
+        "ac_mapping": dict(record.document.ac_mapping),
+    }
+
+
 def _lanes(conn: psycopg.Connection, task_id: str) -> dict[str, str]:
     rows = conn.execute(
         "SELECT model_alias, lane_id, harness FROM run WHERE task_id = %s ORDER BY started_at, id",
@@ -368,6 +416,7 @@ def build(
     preamble, script_lines = acceptance_script(criteria, test_command=test_command, worktree=worktree)
     gates = _gate_records(gate_set)
     review_block = _review_section(conn, task, diff)
+    plan_block = _plan_section(conn, task, criteria, gate=gate)
     # AM-004 §6.1: a page that asks the owner to decide an exhausted or blocked change must say
     # *why* (the failing check and its first error line, the counts, what was tried, the cost). A
     # change that passed its ladder is an ordinary acceptance page and carries no such block.
@@ -412,6 +461,7 @@ def build(
         },
         "gates": gates,
         "review": review_block,
+        "plan": plan_block,
         "why": why,
         "diff": (
             {
@@ -569,6 +619,14 @@ def _render_parts(
         + (f"  [fail-up: {task['risk_escalated_by']}]" if task["risk_escalated_by"] else "")
     )
     lines.append(f"  policy {task['policy_version']} · owner {task['owner']} · repo {task['repo_id']}")
+    plan_block = payload.get("plan") or {}
+    if plan_block.get("recorded"):
+        lines.append(
+            f"  PLAN  {plan_block['steps']} step(s) · AC {plan_block['mapped']}/{plan_block['criteria']} "
+            f"mapped · {plan_block['ref']} · {_quote(plan_block['checkpoint'], 34)}"
+        )
+    elif plan_block.get("required"):
+        lines.append("  PLAN  none recorded — an RSK2+ change needs one before the first edit")
     where = (
         f"3 WHERE  base {task['base_commit'][:12]} · wt {diff.get('worktree') or '(none)'}"
         if diff.get("captured")
@@ -638,10 +696,16 @@ def _render_parts(
     lines.append("  invalidated by: " + _quote(decision["invalidated_by"], 80))
     if payload.get("why"):
         lines.extend(_why_lines(payload["why"]))
-    lines.append(
-        "8 ACTIONS accept (T-29) · reject (T-18 + rollback) · request-change (T-13) · "
-        "stop releases the worktree"
-    )
+    if decision["gate"] == "plan":
+        lines.append(
+            "8 ACTIONS approve (T-08: the first edit) · request-change -> a new plan · "
+            "reject/stop ends the task at its plan"
+        )
+    else:
+        lines.append(
+            "8 ACTIONS accept (T-29) · reject (T-18 + rollback) · request-change (T-13) · "
+            "stop releases the worktree"
+        )
     script: list[str] = []
     if packet.view == "owner":
         lines.append("ACCEPTANCE SCRIPT (generated from the AC bindings — copy and run):")
