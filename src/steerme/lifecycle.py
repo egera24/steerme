@@ -7,7 +7,8 @@ change and its ``task.transitioned`` event commit in one transaction"); ``design
 §10 invariants 1 and 2; ``design/interfaces.md`` §1.2 (the shared error taxonomy).
 
 E0 implements the rows it uses — T-05, T-06, T-17, T-18, T-23, T-24 — and recognises the three
-creation rows (T-01, T-03, T-04) as the intake service's, not this function's. T-06's full guard
+creation rows (T-01, T-03, T-04) as the intake service's, not this function's. E1 adds the stage rows
+it needs (T-09, T-10, T-11, T-13, T-21, T-22, T-29). T-06's full guard
 (WIP cap, budget remaining, config valid, policy allows A2/A3) lives in ``drill.claim_task``, the
 only claim path; this function enforces the "no open approval" half. A second claim caller must
 reuse that path rather than call ``perform("T-06")`` directly (recorded in S33 as a design gap).
@@ -104,14 +105,31 @@ TRANSITIONS: dict[str, Transition] = {
         "current evidence hash",
         park_reasons=("approval",),
     ),
-    # A request-change decision (or a binding finding) sends the change back to the implement stage
-    # (E1.4's bounded repair loop owns the bound; this row records the move).
+    # A request-change decision (or a binding finding) sends the change back to the implement stage.
+    # The bound is not "attempts < 3": AM-004 §2 replaced it with *substantive repairs* plus the
+    # owner's funded rework cycle, and that derived count is `repairs.guard`'s one implementation.
     "T-13": Transition(
         "T-13",
         ("parked",),
         "working",
         "the owner requested a change, or a binding review finding needs a repair",
-        "the implement/repair chain is within its bound (1 + 2)",
+        "substantive repairs < 2, or a funded rework cycle (AM-004 §2)",
+    ),
+    # The two automatic repair rows (E1.4). T-11 answers a failed gate, T-22 a binding finding; both
+    # carry the same AM-004 guard as T-13, so the agent cannot spend a third repair by any road.
+    "T-11": Transition(
+        "T-11",
+        ("verifying",),
+        "working",
+        "a gate failed (agent-attributable, never an environment error)",
+        "substantive repairs < 2, or a funded rework cycle (AM-004 §2)",
+    ),
+    "T-22": Transition(
+        "T-22",
+        ("reviewing",),
+        "working",
+        "REV1 raised a binding blocker finding",
+        "substantive repairs < 2, or a funded rework cycle (AM-004 §2)",
     ),
     # T-06 is performed by `drill.claim_task`, which owns the WIP cap, the budget and the A3
     # policy decision before calling this function; the row's remaining guard (no open approval)
@@ -206,8 +224,8 @@ def transition_row(transition_id: str) -> Transition:
         raise Refusal(
             CONFLICT,
             f"{transition_id} is not a transition of this build's state machine "
-            "(state-machine.md §4 names it; this build implements T-05, T-06, T-09, T-10, T-13, "
-            "T-17, T-18, T-21, T-23, T-24, T-29)",
+            "(state-machine.md §4 names it; this build implements T-05, T-06, T-09, T-10, T-11, "
+            "T-13, T-17, T-18, T-21, T-22, T-23, T-24, T-29)",
         )
     return entry
 
@@ -229,8 +247,11 @@ def _refusal_exists(conn: psycopg.Connection, task_id: str, code: str) -> bool:
 
 
 def _open_approval(conn: psycopg.Connection, task_id: str) -> str | None:
+    """A gate that is waiting for the owner: undecided **and** not withdrawn (AM-004 §5)."""
     row = conn.execute(
-        "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL LIMIT 1", (task_id,)
+        "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL "
+        "AND invalidated_by IS NULL LIMIT 1",
+        (task_id,),
     ).fetchone()
     return row["id"] if row else None
 
@@ -345,20 +366,55 @@ def _guard_packet(
         )
 
 
-def _guard_repair_bound(conn: psycopg.Connection, task_id: str) -> None:
-    """T-13: the implement/repair chain is within 1 + 2 attempts (E1.4's bound, enforced here too)."""
-    attempts = conn.execute(
-        "SELECT count(*) AS n FROM attempt AS a JOIN step AS s ON s.id = a.step_id "
-        "WHERE s.run_id IN (SELECT id FROM run WHERE task_id = %s) AND s.stage = 'implement'",
-        (task_id,),
-    ).fetchone()["n"]
-    if int(attempts) >= 3:
+def _guard_failed_gate(conn: psycopg.Connection, task_id: str) -> None:
+    """T-11: the change's own ladder composed ``fail`` — never an environment error (ESC-03)."""
+    from . import verify as verify_module
+
+    gate_set = verify_module.latest(conn, task_id)
+    if gate_set is None:
         raise Refusal(
             CONFLICT,
-            f"T-13's guard is not met: task {task_id} has already spent {attempts} implement "
-            "attempt(s); the chain is bounded at 1 + 2 repairs",
-            detail="the third failure parks ESC-02 for the owner, not another attempt (E1.4)",
+            f"T-11's guard is not met: no gate set is recorded for {task_id}",
+            detail="run `steerme verify run <task>`: T-11 answers a ladder verdict, not a guess",
         )
+    if gate_set.composition != "fail":
+        raise Refusal(
+            CONFLICT,
+            f"T-11's guard is not met: the gate set composed {gate_set.composition!r}, not 'fail'",
+            detail="an error is ESC-03 (parked incident); a pass goes to review (T-10)",
+        )
+
+
+def _guard_blocked_review(conn: psycopg.Connection, task_id: str) -> None:
+    """T-22: REV1 recorded a binding (gating) finding; advisory findings never send work back."""
+    from . import review as review_module
+
+    recorded = review_module.latest(conn, task_id)
+    if recorded is None:
+        raise Refusal(
+            CONFLICT,
+            f"T-22's guard is not met: no review is recorded for {task_id}",
+            detail="run `steerme review run <task>` before a blocker can repair anything",
+        )
+    if not recorded.gating_findings:
+        raise Refusal(
+            CONFLICT,
+            f"T-22's guard is not met: the review has no binding finding (AM-003 §5)",
+            detail="an advisory finding cannot block or repair; the gate opens on T-21",
+        )
+
+
+def _guard_repair_bound(
+    conn: psycopg.Connection, task_id: str, transition_id: str = "T-13"
+) -> None:
+    """T-11/T-13/T-22: a substantive repair left, or a funded rework cycle (AM-004 §2).
+
+    The rule lives in ``repairs.guard``: the count is *derived* from the attempt records (a cap stop
+    and a no-op spend no round), and a repair may not launch without the prior attempt's record.
+    """
+    from . import repairs as repairs_module
+
+    repairs_module.guard(conn, task_id, transition_id)
 
 
 def perform(
@@ -376,6 +432,7 @@ def perform(
     stage: str | None = None,
     packet_ref: str | None = None,
     review_ref: str | None = None,
+    rework_cycle: int | None = None,
 ) -> TransitionResult:
     """Perform one transition on a task, in the caller's transaction.
 
@@ -401,6 +458,11 @@ def perform(
         raise Refusal(PROTOCOL, f"{transition_id}: a transition needs a non-empty reason")
     if stage is not None and stage not in STAGES:
         raise Refusal(PROTOCOL, f"stage {stage!r} is not one of {', '.join(STAGES)}")
+    if rework_cycle is not None and (
+        not isinstance(rework_cycle, int) or isinstance(rework_cycle, bool) or rework_cycle < 1
+    ):
+        raise Refusal(PROTOCOL, "rework_cycle is the funded cycle's number (1 or 2), not "
+                                f"{rework_cycle!r}")
 
     row = conn.execute("SELECT * FROM task WHERE id = %s FOR UPDATE", (task_id,)).fetchone()
     if row is None:
@@ -467,7 +529,8 @@ def perform(
             )
     if transition_id == "T-06":
         open_approval = conn.execute(
-            "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL LIMIT 1",
+            "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL "
+            "AND invalidated_by IS NULL LIMIT 1",
             (task_id,),
         ).fetchone()
         if open_approval is not None:
@@ -517,8 +580,12 @@ def perform(
         _guard_gate_set(conn, task_id)
     if transition_id == "T-21":
         _guard_packet(conn, task_id, packet_ref=packet_ref, review_ref=review_ref)
-    if transition_id == "T-13":
-        _guard_repair_bound(conn, task_id)
+    if transition_id in ("T-11", "T-13", "T-22"):
+        _guard_repair_bound(conn, task_id, transition_id)
+    if transition_id == "T-11":
+        _guard_failed_gate(conn, task_id)
+    if transition_id == "T-22":
+        _guard_blocked_review(conn, task_id)
 
     conn.execute(
         """
@@ -556,6 +623,8 @@ def perform(
         payload["outcome"] = target_outcome
     if code:
         payload["code"] = code
+    if rework_cycle:
+        payload["rework_cycle"] = rework_cycle
     event = eventlog.append(
         conn,
         type="task.transitioned",

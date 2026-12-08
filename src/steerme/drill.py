@@ -408,6 +408,7 @@ def start_step(
     input_ref: str | None = None,
     policy_action: str = "A5",
     policy_actor: str = "system",
+    effect_tier: str | None = None,
 ) -> Claim:
     """Begin a **new step** of an existing task: a run row, the step, attempt 1 and its fence.
 
@@ -416,8 +417,10 @@ def start_step(
     half of the claim without the transition — this is that half, in one place, under the same
     guards: the task is non-terminal, not closed, and has no open approval.
 
-    The policy decision is the step's own action (A5 review/adjudicate at the task's tier); a deny
-    refuses before any row is written. The caller commits.
+    The policy decision is the step's own action (A5 review/adjudicate at the task's tier by default;
+    an implement repair passes ``policy_action="A3"`` and ``effect_tier="RSK1"`` — the matrix's rule
+    is that editing is RSK1 even for a higher-tier task, which is what ``claim_task`` uses too). A
+    deny refuses before any row is written. The caller commits.
     """
     if conn.autocommit:
         raise Refusal(CONFLICT, "a step must be started inside a transaction (data-model.md §10 invariant 1)")
@@ -432,7 +435,9 @@ def start_step(
     if task["state"] == "closed":
         raise Refusal(CONFLICT, f"task {task_id} is closed ({task['outcome']}); no step runs on it")
     open_approval = conn.execute(
-        "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL LIMIT 1", (task_id,)
+        "SELECT id FROM approval WHERE task_id = %s AND decision IS NULL "
+        "AND invalidated_by IS NULL LIMIT 1",
+        (task_id,),
     ).fetchone()
     if open_approval is not None:
         raise Refusal(
@@ -444,7 +449,7 @@ def start_step(
         conn,
         policy.PolicyRequest(
             action=policy_action,
-            effect_tier=task["risk_tier"],
+            effect_tier=effect_tier or task["risk_tier"],
             actor=policy_actor,
             role=stage,
             task_id=task_id,

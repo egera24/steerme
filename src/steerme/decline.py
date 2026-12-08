@@ -21,7 +21,7 @@ from typing import Any
 
 import psycopg
 
-from . import approvals, eventlog, lifecycle, policy, workspace
+from . import approvals, eventlog, lifecycle, policy, repairs, workspace
 from .refusal import CONFLICT, PROTOCOL, Refusal
 
 #: The gate a decline acts on. A reject is the change gate's disposition, never the plan's.
@@ -44,6 +44,8 @@ class Decline:
     worktree_released: bool
     worktree_path: str
     event_seq: int | None
+    #: The funded rework cycle when the chain was spent (AM-004 §2), else ``None``.
+    rework_cycle: int | None = None
 
     def render(self) -> str:
         lines = [
@@ -58,8 +60,12 @@ class Decline:
             lines.append(
                 "rollback      the change is gone with its worktree; the owner's repository was never written"
             )
+        elif self.rework_cycle:
+            lines.append(
+                f"next          rework cycle {self.rework_cycle}: one directed attempt (AM-004 §2)"
+            )
         else:
-            lines.append("next          the change goes back for a bounded repair (1 + 2 attempts)")
+            lines.append("next          the change goes back for a repair (1 + 2 substantive repairs)")
         return "\n".join(lines)
 
 
@@ -216,7 +222,13 @@ def request_change(
     reason: str,
     actor: str,
 ) -> Decline:
-    """T-13: send the change back to the implement stage after a ``request_change`` decision."""
+    """T-13: send the change back — a repair while a round is left, else a funded rework cycle.
+
+    AM-004 §2's exit: once the substantive repairs are spent, the owner's ``request_change`` funds
+    **one** attempt (a *cycle*), at most two per task; the reason is the mandatory direction and a
+    line identical to an earlier cycle's is refused. While a repair round is left the same decision
+    is an ordinary repair and funds nothing.
+    """
     if conn.autocommit:
         raise Refusal(CONFLICT, "a request-change must run inside a transaction (data-model.md §10 invariant 1)")
     if not isinstance(reason, str) or not reason.strip():
@@ -232,6 +244,24 @@ def request_change(
             + "; a request-change resumes a change held at the change gate",
         )
     decision_row = _decision_row(conn, task_id, approval_id, allowed=REOPENING_DECISIONS)
+    facts = repairs.state(conn, task_id)
+    cycle: int | None = None
+    if not facts.can_repair:
+        if facts.total_exhausted:
+            raise Refusal(
+                CONFLICT,
+                f"task {task_id} has spent {facts.total_attempts} attempt(s); the task total is "
+                f"bounded at {repairs.MAX_TASK_ATTEMPTS}, so no cycle can fund another attempt",
+                detail="the remaining exits are accept, reject or a new task (AM-003 §3)",
+            )
+        # The chain is spent: the decision is the grant, and the grant funds one attempt.
+        cycle = repairs.fund_cycle(
+            conn,
+            task_id,
+            direction=reason.strip(),
+            approval_id=approval_id,
+            actor=actor,
+        )
     result = lifecycle.perform(
         conn,
         task_id,
@@ -240,6 +270,7 @@ def request_change(
         reason=reason.strip(),
         stage="review",
         worktree="keep",
+        rework_cycle=cycle,
     )
     seq = _human_record(
         conn,
@@ -250,7 +281,14 @@ def request_change(
         actor=actor,
         data_class=row["data_class"],
         intent="request_change",
-        extra={"next": "a repair attempt, bounded at 1 + 2 (E1.4)"},
+        extra={
+            "next": (
+                f"rework cycle {cycle}: one directed attempt (AM-004 §2)"
+                if cycle
+                else f"a repair attempt, {facts.repairs_left} round(s) left of 2 (E1.4)"
+            ),
+            "rework_cycle": cycle,
+        },
     )
     return Decline(
         task_id=task_id,
@@ -264,6 +302,7 @@ def request_change(
         worktree_released=False,
         worktree_path="",
         event_seq=seq,
+        rework_cycle=cycle,
     )
 
 

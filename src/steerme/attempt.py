@@ -24,13 +24,16 @@ What this module guarantees:
 
 ``no_progress_turns`` needs the diff hashes a repair attempt produces (E1.4); this runner counts the
 turns without a change in the reported diff hash when the caller supplies one, and otherwise records
-the counter as unmeasured rather than pretending it fired.
+the counter as unmeasured rather than pretending it fired. E1.4 adds the ``measure`` hook: the
+caller measures the attempt's fingerprint on the worktree after the session closed, and it is
+written into the ``AttemptRecord`` — one artifact, no new table.
 """
 
 from __future__ import annotations
 
 import hashlib
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -108,6 +111,21 @@ class AttemptOutcome:
             "cost_coverage": self.cost_coverage,
             "final_text_chars": len(self.final_text),
         }
+
+
+@dataclass(frozen=True)
+class AttemptMeasure:
+    """What the attempt changed, measured by the caller **after** the session closed.
+
+    AM-004 §2 needs the change's fingerprint to tell a *substantive* repair from a no-op; AM-003 §3
+    needs it in the ``AttemptRecord``. The values are measured on the worktree, never claimed by the
+    harness: the two content-addressed diff digests and the set of failing checks.
+    """
+
+    source_diff_sha: str = ""
+    test_diff_sha: str = ""
+    failing_checks: tuple[str, ...] = ()
+    files_touched: tuple[str, ...] = ()
 
 
 def _bounded(text: str, limit: int = 2_000_000) -> str:
@@ -208,13 +226,15 @@ def run_attempt(
     source_diff_sha: str = "",
     test_diff_sha: str = "",
     files_touched: list[str] | None = None,
+    measure: Callable[[], AttemptMeasure] | None = None,
     clock=time.monotonic,
 ) -> AttemptOutcome:
     """Run one attempt under its budget, close it in the store, and return what happened.
 
     ``claim`` is the orchestrator's claim (``steerme.drill.claim_task``: T-06, one run row, one
     ``running`` step with a fence, attempt n). This function owns the attempt's **life**; the caller
-    owns the attempt's **reason** (why now, what to do next).
+    owns the attempt's **reason** (why now, what to do next) and, through ``measure``, the attempt's
+    **fingerprint** (the diff digests and failing checks the repair bound counts — AM-004 §2).
     """
     if conn.autocommit:
         raise Refusal(CONFLICT, "an attempt must run inside a transaction (data-model.md §10 invariant 1)")
@@ -401,6 +421,23 @@ def run_attempt(
         )
         raw_ref = raw_artifact.id
 
+    # What the attempt changed, measured on the worktree after the session closed (AM-004 §2's
+    # fingerprint). A measurement failure never loses the record: it stays empty and the repair
+    # counter treats an unmeasured attempt conservatively.
+    measure_error = ""
+    if measure is not None:
+        try:
+            measured = measure()
+        except Exception as exc:  # noqa: BLE001 - a measurement must not lose the attempt
+            measured = None
+            measure_error = f"{type(exc).__name__}: {exc}"[:200]
+        if measured is not None:
+            source_diff_sha = measured.source_diff_sha or source_diff_sha
+            test_diff_sha = measured.test_diff_sha or test_diff_sha
+            if measured.failing_checks:
+                failing_checks = list(measured.failing_checks)
+            if measured.files_touched:
+                files_touched = list(measured.files_touched)
     record = {
         "attempt": claim.attempt_id,
         "run": claim.run_id,
@@ -436,6 +473,8 @@ def run_attempt(
             "probed_at": capabilities.probed_at,
         },
     }
+    if measure_error:
+        record["measure_error"] = measure_error
     artifact = artifacts.register(
         conn,
         canonical_json_bytes(record),
@@ -556,6 +595,7 @@ def run_attempt(
 
 
 __all__ = [
+    "AttemptMeasure",
     "AttemptOutcome",
     "AGENT_EVENT_SAMPLE_EVERY",
     "FAILED",

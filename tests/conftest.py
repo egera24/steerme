@@ -111,7 +111,7 @@ def migrations() -> tuple[migrate.Migration, ...]:
 @pytest.fixture()
 def migrated(owner_conn: psycopg.Connection, migrations: tuple[migrate.Migration, ...]):
     applied = migrate.apply(owner_conn, migrations)
-    assert [item.version for item in applied] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [item.version for item in applied] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     owner_conn.commit()
     return owner_conn
 

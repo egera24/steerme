@@ -27,7 +27,7 @@ from typing import Callable
 import psycopg
 
 from . import approvals, artifacts, attempt, audit, claude_code, config as config_module, db, drill, paths, policy, startup, tasks
-from . import accept, decline, packet, report, review
+from . import accept, decline, packet, repairs, report, review
 from . import migrate as migrations_module
 from . import runtime, verify, workspace
 from .intake import evaluate, parse_request
@@ -276,6 +276,12 @@ def cmd_task_show(args: argparse.Namespace) -> int:
     try:
         row = tasks.get_task(conn, args.task_id)
         print(tasks.describe_task(row))
+        # E1.4: the numbers a decision page carries (AM-004 §6.1) are the task's, not the page's.
+        facts = repairs.state(conn, args.task_id)
+        if facts.attempts or facts.grants:
+            print(facts.render())
+            for note in facts.notes:
+                print(f"  {note}")
         events = tasks.task_events(conn, args.task_id)
         print(f"events        {len(events)}")
         for event in events:
@@ -543,6 +549,103 @@ def cmd_task_request_change(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def cmd_task_repair_state(args: argparse.Namespace) -> int:
+    """The derived repair numbers (E1.4): attempts, substantive repairs, stops, cycles."""
+    conn = db.connect(db.app_dsn())
+    try:
+        facts = repairs.state(conn, args.task_id)
+        if args.json:
+            print(
+                _json(
+                    {
+                        "task": facts.task_id,
+                        "attempts": [fact.as_payload() for fact in facts.attempts],
+                        "substantive": facts.substantive,
+                        "substantive_cap": repairs.MAX_SUBSTANTIVE_REPAIRS,
+                        "cap_stops": facts.cap_stops,
+                        "no_ops": facts.no_ops,
+                        "defects": facts.defects,
+                        "task_attempts": facts.total_attempts,
+                        "task_attempts_cap": repairs.MAX_TASK_ATTEMPTS,
+                        "cycles_used": facts.cycles_used,
+                        "cycles_funded": facts.cycles_funded,
+                        "cycles_cap": repairs.MAX_REWORK_CYCLES,
+                        "repeated_signature": facts.repeated_signature,
+                        "exhausted": facts.exhausted,
+                        "mode": facts.mode,
+                        "notes": list(facts.notes),
+                    }
+                )
+            )
+            return 0
+        print(facts.render())
+        for note in facts.notes:
+            print(f"  {note}")
+        if facts.repeated_signature:
+            print("  a failure signature repeats an earlier attempt: ESC-02 parks before a repair")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_task_repair(args: argparse.Namespace) -> int:
+    """E1.4: the loop's decision point after a failure — repair, spend a cycle, or park ESC-02."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        outcome = repairs.begin_repair(
+            conn,
+            args.task_id,
+            reason=args.note,
+            actor=args.actor,
+            config=loaded,
+            table=table,
+            view=args.view,
+            requested_by=args.requested_by,
+        )
+        conn.commit()
+        print(outcome.render())
+        if outcome.packet_ref:
+            print(f"packet ref    steerme packet read {outcome.packet_ref}")
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def cmd_packet_refresh(args: argparse.Namespace) -> int:
+    """AM-004 §5: a defective page is paperwork — re-render it on the same evidence, re-open the gate."""
+    _root, config_dir, _migrations = _resolve_paths(args)
+    loaded = config_module.load(config_dir, repo_root=paths.repo_root())
+    table = policy.PolicyTable.from_config(loaded)
+    conn = db.connect(db.app_dsn())
+    try:
+        result = packet.refresh(
+            conn,
+            args.task_id,
+            reason=args.reason,
+            view=args.view,
+            config=loaded,
+            table=table,
+            actor=args.actor,
+        )
+        conn.commit()
+        print(result.render())
+        if args.show:
+            print("")
+            print(result.rendered.rstrip())
+        return 0
+    except Refusal:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def cmd_task_retier(args: argparse.Namespace) -> int:
     conn = db.connect(db.app_dsn())
     try:
@@ -796,10 +899,23 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
         ws = workspace.recorded(conn, args.task_id)
         if not ws.path.exists():
             raise Refusal(CONFLICT, f"the workspace {ws.path} does not exist; prepare it first")
+        # E1.4: a repair attempt carries the last at most five AttemptRecords in L2 (AM-003 §3). A
+        # prior attempt with no readable record is a defect and refuses the launch.
+        facts = repairs.state(conn, args.task_id)
+        if facts.attempts and facts.last is not None and facts.last.defect:
+            raise Refusal(
+                PROTOCOL,
+                f"the last implement attempt ({facts.last.attempt_id}) has no readable AttemptRecord",
+                detail=(
+                    "a repair is rebuilt from L0-L2 and the record (AM-003 §3); launching without it "
+                    "would re-explore the repository and retry the same hypothesis"
+                ),
+            )
+        l2_ref, l2_text = repairs.repair_input(conn, args.task_id)
         if args.driver == "fake":
             adapter = _fake_runtime(args.fake, args.task_id)
-            instruction_ref = args.instruction_ref or "task request artifact"
-            prompt = ""
+            instruction_ref = args.instruction_ref or l2_ref or "task request artifact"
+            prompt = l2_text
         else:
             if not args.settings:
                 raise Refusal(
@@ -813,9 +929,10 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
                     detail="the instruction is recorded as an artifact and referenced by the attempt",
                 )
             text = Path(args.instruction_file).read_text(encoding="utf-8")
+            combined = f"{l2_text}\n---\n\n{text}" if l2_text else text
             instruction = artifacts.register(
                 conn,
-                text.encode("utf-8"),
+                combined.encode("utf-8"),
                 kind="evidence",
                 scope="task",
                 data_class="internal",
@@ -823,17 +940,49 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
                 task_id=args.task_id,
             )
             instruction_ref = instruction.id
-            prompt = text
+            prompt = combined
             adapter = claude_code.ClaudeCodeRuntime(
                 settings_path=Path(args.settings), prompt=prompt
             )
+        if l2_text:
+            print(
+                f"l2            {len(facts.attempts[-repairs.L2_LIMIT:])} attempt record(s) "
+                f"carried as {l2_ref}"
+            )
         capabilities = adapter.probe()
+        task_row = conn.execute(
+            "SELECT state FROM task WHERE id = %s", (args.task_id,)
+        ).fetchone()
+        task_state = task_row["state"] if task_row is not None else None
         if args.resume:
             # A retry is a **new attempt on the failed step**, under a new fence
             # (state-machine.md §7.1 step 4: resume only at a step boundary whose output is
             # content-addressed). The claim path is not re-entered: the task is already working.
             claim = drill.resume_attempt(
                 conn, args.task_id, worker_id=args.worker_id, lease_seconds=args.lease_seconds
+            )
+        elif task_state == "working" and facts.attempts:
+            # E1.4: a repair attempt starts a **new implement step** in a task the owner's
+            # request_change (T-13) or a failed gate (T-11) has already put back to `working`.
+            claim = drill.start_step(
+                conn,
+                args.task_id,
+                stage="implement",
+                kind="model",
+                label=f"repair: one {capabilities.harness} attempt",
+                worker_id=args.worker_id,
+                lease_seconds=args.lease_seconds,
+                table=policy.PolicyTable.from_config(loaded),
+                harness=capabilities.harness,
+                harness_version=capabilities.version,
+                harness_sha256=capabilities.exe_sha256,
+                lane_id=args.lane_id,
+                model_alias=args.model_alias,
+                isolation_label="T0 worktree prepared by E1.1; isolation tiers are E4/E7",
+                workspace_ref=ws.workspace_ref,
+                input_ref=l2_ref,
+                policy_action="A3",
+                effect_tier="RSK1",
             )
         else:
             claim = drill.claim_task(
@@ -852,6 +1001,7 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
                 stage="implement",
                 step_kind="model",
                 step_label=f"implement: one {capabilities.harness} attempt",
+                input_ref=l2_ref,
             )
         if claim is None:
             print("status        no task to claim (it is not queued, or the WIP cap is reached)")
@@ -878,6 +1028,16 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
             ),
             permission_mode=args.permission_mode,
         )
+        def measure() -> attempt.AttemptMeasure:
+            """The attempt's fingerprint, measured on the worktree after the session closed."""
+            diff = workspace.capture_diff(conn, args.task_id, config=loaded)
+            return attempt.AttemptMeasure(
+                source_diff_sha=diff.source_sha256,
+                test_diff_sha=diff.test_sha256,
+                failing_checks=tuple(verify.failing_checks(conn, args.task_id)),
+                files_touched=tuple(diff.files_changed),
+            )
+
         outcome = attempt.run_attempt(
             conn,
             claim,
@@ -885,6 +1045,7 @@ def cmd_attempt_run(args: argparse.Namespace) -> int:
             request=request,
             worker_id=args.worker_id,
             approach=args.approach,
+            measure=None if args.no_measure else measure,
         )
         conn.commit()
         payload = outcome.as_payload()
@@ -1309,6 +1470,25 @@ def _build_parser() -> argparse.ArgumentParser:
     reopened.add_argument("--actor", default="human:owner")
     reopened.set_defaults(handler=cmd_task_request_change)
 
+    repair_state = task_sub.add_parser(
+        "repair-state", help="E1.4: the derived repair numbers (attempts, repairs, cycles)"
+    )
+    repair_state.add_argument("task_id")
+    repair_state.add_argument("--json", action="store_true")
+    repair_state.set_defaults(handler=cmd_task_repair_state)
+
+    repair = task_sub.add_parser(
+        "repair",
+        help="E1.4 / T-11 / T-22: after a failure — a bounded repair, or park ESC-02 for the owner",
+    )
+    _add_platform_args(repair)
+    repair.add_argument("task_id")
+    repair.add_argument("--note", required=True, help="why the loop is deciding now (one line)")
+    repair.add_argument("--view", default="owner", choices=packet.VIEWS)
+    repair.add_argument("--requested-by", default="system")
+    repair.add_argument("--actor", default="system")
+    repair.set_defaults(handler=cmd_task_repair)
+
     review_parser = subparsers.add_parser("review", help="the review record (I-3, REV1)")
     review_sub = review_parser.add_subparsers(dest="review_command", required=True)
     review_run = review_sub.add_parser(
@@ -1344,6 +1524,17 @@ def _build_parser() -> argparse.ArgumentParser:
     packet_read = packet_sub.add_parser("read", help="print a recorded packet exactly as it was recorded")
     packet_read.add_argument("packet_ref")
     packet_read.set_defaults(handler=cmd_packet_read)
+    packet_refresh = packet_sub.add_parser(
+        "refresh",
+        help="AM-004 §5: re-render a defective page on the same evidence and re-open the gate",
+    )
+    _add_platform_args(packet_refresh)
+    packet_refresh.add_argument("task_id")
+    packet_refresh.add_argument("--reason", required=True, help="what was wrong with the page")
+    packet_refresh.add_argument("--view", default="owner", choices=packet.VIEWS)
+    packet_refresh.add_argument("--actor", default="system")
+    packet_refresh.add_argument("--show", action="store_true", help="also print the re-rendered page")
+    packet_refresh.set_defaults(handler=cmd_packet_refresh)
 
     audit_parser = subparsers.add_parser("audit", help="the audit export")
     audit_sub = audit_parser.add_subparsers(dest="audit_command", required=True)
@@ -1555,6 +1746,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="the instruction text given to the harness (claude-code); registered as an artifact",
     )
     attempt_run.add_argument("--approach", default="")
+    attempt_run.add_argument(
+        "--no-measure",
+        action="store_true",
+        help="do not measure the attempt's diff/failing-check fingerprint (records it as unmeasured)",
+    )
     attempt_run.add_argument("--settings", default=None, help="the --settings file (claude-code only)")
     attempt_run.add_argument("--worker-id", default="worker-1")
     attempt_run.add_argument("--lease-seconds", type=int, default=600)

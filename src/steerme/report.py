@@ -194,8 +194,9 @@ def report_change(
             f"the review has {len(recorded.gating_findings)} gating finding(s): findings blockers must "
             "be zero before the gate opens",
             detail=(
-                f"the change goes back for a repair (T-13, bounded at 1 + 2): {recorded.findings_ref}; "
-                "the owner may also reject it"
+                f"the change goes back through T-22 (`steerme task repair {task_id}`), which is "
+                f"bounded at 2 substantive repairs with the owner's funded cycle as its exit (AM-004); "
+                f"{recorded.findings_ref}"
             ),
         )
 

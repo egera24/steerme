@@ -40,7 +40,7 @@ from typing import Any
 
 import psycopg
 
-from . import artifacts, audit, review, taxonomy, verify, workspace
+from . import artifacts, audit, repairs, review, taxonomy, verify, workspace
 from .canonical import canonical_json_bytes, canonical_timestamp
 from .refusal import CONFLICT, PROTOCOL, Refusal
 
@@ -290,6 +290,9 @@ def _review_section(
                 "where": f"{finding.file}:{finding.line}",
                 "claim": finding.claim,
                 "kind": finding.evidence_kind,
+                # AM-004 §6.1 item 4: a block says what would show it is real.
+                "reproduction": finding.reproduction,
+                "ac": finding.ac_id,
             }
             for finding in record.binding_findings
         ],
@@ -365,6 +368,10 @@ def build(
     preamble, script_lines = acceptance_script(criteria, test_command=test_command, worktree=worktree)
     gates = _gate_records(gate_set)
     review_block = _review_section(conn, task, diff)
+    # AM-004 §6.1: a page that asks the owner to decide an exhausted or blocked change must say
+    # *why* (the failing check and its first error line, the counts, what was tried, the cost). A
+    # change that passed its ladder is an ordinary acceptance page and carries no such block.
+    why = repairs.why(conn, task_id, gates=gates, review_block=review_block)
     evidence_hash = audit.approval_evidence_hash(conn, task_id)
     policy_version = str(task["policy_version"])
     caps = {
@@ -405,6 +412,7 @@ def build(
         },
         "gates": gates,
         "review": review_block,
+        "why": why,
         "diff": (
             {
                 "captured": True,
@@ -483,6 +491,59 @@ def render(packet: Packet, *, script_lines: list[ScriptLine], preamble: list[str
     """The view's page. Both views carry the same sections; the expansion differs, not the content."""
     page, script, at = _render_parts(packet, script_lines=script_lines, preamble=preamble)
     return "\n".join(page[:at] + script + page[at:])
+
+
+def _why_lines(why: dict[str, Any]) -> list[str]:
+    """The "why you are being asked" block (AM-004 §6.1), bounded to what one screen can carry.
+
+    It is bounded, never dropped: three attempts, one error line, one finding — the refs are the path
+    to the full record. If the block does not fit the budget the packet refuses (``build``), so the
+    platform trims what it shows, never *that it says why*.
+    """
+    head = why.get("code") or ("review block" if why.get("block") else "rework cycle")
+    lines = [f"WHY YOU ARE BEING ASKED  {head} — {_quote(why.get('summary') or '', 58)}"]
+    stopped = why.get("stopped_at") or {}
+    if stopped:
+        exit_bit = (
+            f" (exit {stopped['exit_code']})" if stopped.get("exit_code") is not None else ""
+        )
+        lines.append(
+            f"  stopped at  {stopped.get('gate_id')} {str(stopped.get('verdict') or '').upper()}"
+            f"{exit_bit}: {_quote(stopped.get('first_error') or '', 58)}"
+            + (f" [{stopped.get('evidence_ref')}]" if stopped.get("evidence_ref") else "")
+        )
+    counts = why.get("attempts") or {}
+    lines.append("  attempts    " + _quote(counts.get("summary") or "", 84))
+    tried = list(why.get("tried") or [])
+    if tried:
+        lines.append("  tried (newest first)")
+        for line in tried:
+            lines.append(f"    {_quote(line, 90)}")
+        if why.get("tried_hidden"):
+            lines.append(f"    (+{why['tried_hidden']} older in the task record)")
+    block = why.get("block")
+    if block:
+        shows = (
+            f" · reproduction: {_quote(block['reproduction'], 34)}"
+            if block.get("reproduction")
+            else (f" · violates AC-{block['ac']}" if block.get("ac") else "")
+        )
+        lines.append(
+            f"  blocked by  {block['finding']} {block['severity']} {block['where']} "
+            f"[{block['kind']}] — {_quote(block['claim'], 40)}{shows}"
+        )
+    nxt = why.get("next_attempt") or {}
+    lines.append(
+        "  next        one directed cycle: say what to do differently · "
+        f"{nxt.get('cost_left_usd')} USD / {nxt.get('wall_left_s')} s / {nxt.get('human_left_min')} "
+        "human min left"
+    )
+    lines.append(
+        "  options     "
+        + _quote(" · ".join(str(item.get("option")) for item in why.get("options") or []), 80)
+    )
+    lines.append(f"  record      {why.get('record')}")
+    return lines
 
 
 def _render_parts(
@@ -575,6 +636,8 @@ def _render_parts(
         f"policy {decision['policy_version']} · {decision['view']} view"
     )
     lines.append("  invalidated by: " + _quote(decision["invalidated_by"], 80))
+    if payload.get("why"):
+        lines.extend(_why_lines(payload["why"]))
     lines.append(
         "8 ACTIONS accept (T-29) · reject (T-18 + rollback) · request-change (T-13) · "
         "stop releases the worktree"
@@ -644,6 +707,129 @@ def record(conn: psycopg.Connection, packet: Packet, *, data_class: str = "inter
     )
 
 
+@dataclass(frozen=True)
+class Refresh:
+    """The result of a paperwork withdrawal: the new page and the gate it re-opened."""
+
+    task_id: str
+    withdrawn: str
+    packet_ref: str
+    packet_view: str
+    approval_id: str
+    evidence_hash: str
+    lines: int
+    columns: int
+    fits: bool
+    rendered: str
+
+    def render(self) -> str:
+        return "\n".join(
+            [
+                f"task          {self.task_id}",
+                f"withdrawn     {self.withdrawn}  (cause packet_defect; no attempt, round or cycle spent)",
+                f"packet        {self.packet_ref}  {self.lines} lines × {self.columns} columns  "
+                f"{'fits one screen' if self.fits else 'OVER BUDGET'}  ({self.packet_view} view)",
+                f"approval      {self.approval_id}  gate change  evidence {self.evidence_hash[:16]}…",
+                "evidence      unchanged: the re-render shows the same bytes the owner was asked about",
+            ]
+        )
+
+
+def refresh(
+    conn: psycopg.Connection,
+    task_id: str,
+    *,
+    reason: str,
+    view: str = DEFAULT_VIEW,
+    config: Any = None,
+    table: Any = None,
+    actor: str = "system",
+    requested_by: str = "system",
+) -> Refresh:
+    """AM-004 §5: a defective page is paperwork — re-render it, withdraw the request, re-open it.
+
+    The platform re-renders the packet **for the same evidence** and withdraws the undecided gate
+    request with ``cause = packet_defect``; it opens a new request naming the new page and the
+    reason. No attempt, repair round or rework cycle is spent, and ``evidence_hash`` must not move:
+    if the bytes under review changed, it is a new change (T-19), not paperwork.
+    """
+    from . import approvals
+
+    if conn.autocommit:
+        raise Refusal(CONFLICT, "a packet refresh must run inside one transaction")
+    if not isinstance(reason, str) or not reason.strip():
+        raise Refusal(PROTOCOL, "a packet refresh needs a one-line reason (what was wrong with the page)")
+    if table is None:
+        raise Refusal(PROTOCOL, "a packet refresh needs the policy table to re-open the gate")
+    task = conn.execute("SELECT * FROM task WHERE id = %s FOR UPDATE", (task_id,)).fetchone()
+    if task is None:
+        raise Refusal(CONFLICT, f"task {task_id} does not exist")
+    if task["state"] != "parked" or task["park_reason"] != "approval":
+        raise Refusal(
+            CONFLICT,
+            f"task {task_id} is {task['state']}"
+            + (f" ({task['park_reason']})" if task["park_reason"] else "")
+            + "; a defective page is re-rendered while the owner's gate waits",
+        )
+    row = conn.execute(
+        "SELECT * FROM approval WHERE task_id = %s AND gate = 'change' AND decision IS NULL "
+        "AND invalidated_by IS NULL ORDER BY requested_at DESC LIMIT 1 FOR UPDATE",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        raise Refusal(
+            CONFLICT,
+            f"task {task_id} has no undecided change request to withdraw",
+            detail="a decided request stands: the page is re-rendered beside it and a new request opened (AM-004 §5)",
+        )
+    before = audit.approval_evidence_hash(conn, task_id)
+    if row["evidence_hash"] != before:
+        raise Refusal(
+            CONFLICT,
+            "the evidence set moved since this request was opened: that is a new change (T-19), "
+            "not a defective page",
+            detail="re-run the report so the owner decides on what the store holds now",
+        )
+    built = build(conn, task_id, view=view, gate="change", config=config)
+    recorded = record(conn, built, data_class=task["data_class"])
+    after = audit.approval_evidence_hash(conn, task_id)
+    if after != before:
+        raise Refusal(
+            CONFLICT,
+            "the evidence moved while the page was re-rendered; a re-render must not move it",
+            detail=f"{before[:16]}… -> {after[:16]}…; nothing was withdrawn",
+        )
+    approvals.invalidate(
+        conn,
+        row["id"],
+        cause="packet_defect",
+        actor=actor,
+        new_value=recorded.artifact_ref,
+    )
+    requested = approvals.request(
+        conn,
+        task_id,
+        "change",
+        table=table,
+        requested_by=requested_by,
+        config=config,
+        packet_ref=recorded.artifact_ref,
+    )
+    fits = recorded.fits
+    return Refresh(
+        task_id=task_id,
+        withdrawn=row["id"],
+        packet_ref=recorded.artifact_ref,
+        packet_view=view,
+        approval_id=requested.approval_id,
+        evidence_hash=before,
+        lines=int(fits["lines"]),
+        columns=int(fits["columns"]),
+        fits=bool(fits["fits"]),
+        rendered=recorded.rendered,
+    )
+
+
 def _payload(conn: psycopg.Connection, packet_ref: str) -> dict[str, Any]:
     row = conn.execute("SELECT kind FROM artifact WHERE id = %s", (packet_ref,)).fetchone()
     if row is None:
@@ -689,6 +875,7 @@ __all__ = [
     "PACKET_MAX_LINES",
     "PACKET_VERSION",
     "Packet",
+    "Refresh",
     "ScriptLine",
     "VIEWS",
     "acceptance_script",
@@ -697,5 +884,6 @@ __all__ = [
     "latest",
     "read",
     "record",
+    "refresh",
     "render",
 ]

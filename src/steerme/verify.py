@@ -780,6 +780,22 @@ def latest(conn: psycopg.Connection, task_id: str) -> GateSet | None:
     return None
 
 
+def failing_checks(conn: psycopg.Connection, task_id: str) -> list[str]:
+    """The gate ids the task's latest gate set failed on (E1.4's record fingerprint).
+
+    ``not_run`` and ``error`` are included: they are things that did not pass, and a repair that
+    leaves them unchanged has not moved the change. A task with no gate set has no failing checks.
+    """
+    gate_set = latest(conn, task_id)
+    if gate_set is None:
+        return []
+    return [
+        gate.gate_id
+        for gate in gate_set.gates
+        if gate.verdict in ("fail", "error", "not_run")
+    ]
+
+
 def _red_before_fix(
     *,
     task: dict[str, Any],

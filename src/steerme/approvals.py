@@ -80,7 +80,7 @@ SURFACES: tuple[str, ...] = ("cli", "board", "out_of_band", "notification")
 #: Where an approval may be *decided*. FR-HIT-07: a decision needs a surface that can display the
 #: diff; `notification` can raise a request and can never carry a decision.
 DECISION_SURFACES: tuple[str, ...] = ("cli", "board", "out_of_band")
-CAUSES: tuple[str, ...] = ("diff_change", "policy_change", "evidence_change")
+CAUSES: tuple[str, ...] = ("diff_change", "policy_change", "evidence_change", "packet_defect")
 REVIEWER_MODES: tuple[str, ...] = ("owner", "agent", "absent")
 #: AM-002 §4: the view a decision was taken on. A row with no view reads as ``coding_reviewer``
 #: (every pre-AM-002 row); a new decision stores the resolved value, so the record is complete.
@@ -238,7 +238,8 @@ def request(
         raise Refusal(CONFLICT, f"task {task_id} is closed; a closed task cannot open a gate")
 
     open_row = conn.execute(
-        "SELECT id FROM approval WHERE task_id = %s AND gate = %s AND decision IS NULL",
+        "SELECT id FROM approval WHERE task_id = %s AND gate = %s AND decision IS NULL "
+        "AND invalidated_by IS NULL",
         (task_id, gate),
     ).fetchone()
     if open_row is not None:
@@ -649,7 +650,14 @@ def invalidate(
     actor: str = "system",
     new_value: str | None = None,
 ) -> InvalidateResult:
-    """Record that the evidence or the policy version changed. Never rewrites the decision."""
+    """Record that the evidence or the policy version changed, or withdraw a defective page.
+
+    AM-004 §5 adds the fourth cause: a **``packet_defect``** withdraws an *undecided* request whose
+    page is the platform's own artifact (a rendering, an acceptance script, a missing "what did not
+    run" line). It consumes no attempt, moves no ``evidence_hash``, and never decides anything — only
+    a human decides. A request that was already decided stands: the decision is the record and the
+    page is re-rendered beside it.
+    """
     if conn.autocommit:
         raise Refusal(CONFLICT, "an invalidation must run inside a transaction")
     if cause not in CAUSES:
@@ -664,8 +672,19 @@ def invalidate(
     ).fetchone()
     if row is None:
         raise Refusal(CONFLICT, f"approval {approval_id} does not exist")
-    field_name = "policy_version" if cause == "policy_change" else "evidence_hash"
-    old_value = row["policy_version"] if field_name == "policy_version" else row["evidence_hash"]
+    if cause == "packet_defect":
+        if row["decision"] is not None:
+            raise Refusal(
+                CONFLICT,
+                f"approval {approval_id} was already decided ({row['decision']}): a decided request "
+                "stands, and the page is re-rendered beside it (AM-004 §5)",
+                detail="open a new request for the new page instead of withdrawing the decision",
+            )
+        field_name = "packet_ref"
+        old_value = row["packet_ref"]
+    else:
+        field_name = "policy_version" if cause == "policy_change" else "evidence_hash"
+        old_value = row["policy_version"] if field_name == "policy_version" else row["evidence_hash"]
     if row["invalidated_by"] is not None:
         return InvalidateResult(
             approval_id=approval_id,
