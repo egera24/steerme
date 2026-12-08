@@ -1,3 +1,6 @@
+> **ARCHIVED (2026-12-08).** This repository is frozen and read-only. SteerMe continues as a thin runner in
+> [`steerme-core`](../steerme-core/README.md); the rules worth keeping are in `steerme-core/RULES.md`.
+
 # steerme
 
 Implementation repository for the **SteerMe** — an autonomous software-engineering platform that takes a
