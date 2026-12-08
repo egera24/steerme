@@ -41,6 +41,51 @@ def test_no_gates_is_not_run_not_pass():
     assert verify.compose(()) == "not_run"
 
 
+def test_the_composition_is_the_profile_s_gates_only():
+    """A gate the class's profile does not require is deferred, not composed (E1.5's own reading).
+
+    The first TC-02 change found the opposite: VF-test listed V1, the test-only class has no build
+    command, V1 came back `not_run` and the whole change could never compose a pass.
+    """
+    configured = verify.Profile(
+        profile_id="VF-test",
+        gates=("V0", "V4", "V5", "V6", "V8"),
+        not_run=("V1",),
+        v1_commands=(),
+        test_command="declared",
+        requires_red_before_fix=False,
+    )
+    gates = (
+        gate("V0", "pass"),
+        gate("V1", "not_run", skipped_reason="not_applicable"),
+        gate("V4", "pass"),
+        gate("V5", "pass"),
+    )
+    inside, outside = verify.split_by_profile(gates, configured)
+    assert [item.gate_id for item in inside] == ["V0", "V4", "V5"]
+    assert verify.compose(inside) == "pass"
+    assert outside == [
+        {
+            "gate_id": "V1",
+            "reason": "not required by the VF-test profile (the ladder ran it: not_run)",
+        }
+    ]
+
+
+def test_no_shipped_profile_requires_a_gate_it_cannot_run(tmp_path):
+    """`V1` needs a command; a profile with none must not list it as required (it would never pass)."""
+    from conftest import make_config_repo
+    from steerme import config
+
+    repo = make_config_repo(tmp_path, "schema_version: 1\nmax_concurrent_tasks: 1\n")
+    loaded = config.load(repo / "config", repo_root=repo)
+    for profile_id in ("VF-code", "VF-test", "VF-doc", "VF-contract"):
+        configured = verify.profile(loaded, profile_id)
+        if not configured.v1_commands:
+            assert "V1" not in configured.gates, profile_id
+            assert "V1" in configured.not_run, profile_id
+
+
 def test_a_not_run_gate_must_carry_a_reason():
     with pytest.raises(Refusal) as caught:
         verify.GateEvidence(gate_id="V3", verdict="not_run")

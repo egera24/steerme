@@ -33,40 +33,48 @@ profiles:
       - "python -m compileall -q app"
     test_command: declared
     requires_red_before_fix: true
+  # A test-only change: there is no build step to run, so V1 is not part of this class's profile (it
+  # is recorded as deferred, never as a pass); V5 still runs, because the acceptance bindings are what
+  # the new tests pin.
   VF-test:
     gates:
       - V0
-      - V1
       - V4
+      - V5
       - V6
       - V8
     not_run:
+      - V1
       - V8-diff-coverage
       - assertion-count
     v1_commands: []
     test_command: declared
     requires_red_before_fix: false
+  # A documentation change: no build step (V1 deferred), and the acceptance bindings are still checked.
   VF-doc:
     gates:
       - V0
-      - V1
+      - V5
       - V6
     not_run:
+      - V1
       - doc-link-check
       - V6-if-tests-touched
     v1_commands: []
     test_command: declared
     requires_red_before_fix: false
+  # A contract/schema change: the class carries no build command of its own in this build, so V1 is
+  # deferred rather than a not_run that would make every contract change uncomposable.
   VF-contract:
     gates:
       - V0
-      - V1
       - V4
       - V5
       - V6
       - D-064
       - V8
     not_run:
+      - V1
       - V10-contract
       - V10-migration
       - V5-on-every-AC

@@ -650,7 +650,8 @@ def _render_parts(
     )
     lines.append(f"  {'records: ' if packet.view == 'coding_reviewer' else 'what ran: '}{_quote(detail, 92)}")
     deferred_ids = [item["gate_id"] for item in gates.get("deferred") or []]
-    skipped = list(gates["not_run"]) + deferred_ids
+    # One id per check: a gate that did not run and is also deferred is still one missing gate.
+    skipped = list(dict.fromkeys(list(gates["not_run"]) + [item for item in deferred_ids if item]))
     lines.append(
         "  NOT RUN (deferred, never a pass): " + (", ".join(item for item in skipped if item) or "none")
     )

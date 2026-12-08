@@ -197,6 +197,35 @@ def profile(config: Any, profile_id: str) -> Profile:
     )
 
 
+def split_by_profile(
+    gates: tuple[GateEvidence, ...], configured: Profile
+) -> tuple[tuple[GateEvidence, ...], list[dict[str, str]]]:
+    """The gates this profile requires (the composition set) and the ones it does not (deferred).
+
+    The profile is the authority on what the class's change is judged by (E1.5: "the composition
+    judges the slice profile that E1 actually promised"). A gate the ladder can run but the class's
+    profile does not require — V1 on a test-only change, D-064 on a class that carries no regression
+    test — is **not silently dropped**: it keeps its recorded verdict and moves to the deferred list,
+    where the packet shows it and nothing is claimed as a pass. Without this, a class whose profile
+    holds an inapplicable gate (`not_run`) could never compose a pass at all — which is exactly what
+    the first TC-02 change found.
+    """
+    required = set(configured.gates)
+    inside = tuple(gate for gate in gates if gate.gate_id in required)
+    outside = [
+        {
+            "gate_id": gate.gate_id,
+            "reason": (
+                f"not required by the {configured.profile_id} profile "
+                f"(the ladder ran it: {gate.verdict})"
+            ),
+        }
+        for gate in gates
+        if gate.gate_id not in required
+    ]
+    return inside, outside
+
+
 # ---------------------------------------------------------------------------
 # Running a command (one place, so every gate records the same fields)
 # ---------------------------------------------------------------------------
@@ -636,10 +665,16 @@ def run_profile(
     # class's full profile (VF-code) also requires V2/V3/V9/V12; they are E2's, and they are recorded
     # in the evidence payload as deferred with the reason — a reader can see the incompleteness
     # without an unrun gate dragging the composition of a change that did everything E1 requires.
+    # A gate the profile lists as not-run but the ladder actually ran is described by its verdict
+    # below (`split_by_profile`); listing it twice would read as two missing checks.
+    ran = {gate.gate_id for gate in gates}
     deferred = [
         {"gate_id": gate_id, "reason": "not built in the E1 slice profile; E2 owns the full ladder"}
         for gate_id in configured.not_run
+        if gate_id not in ran
     ]
+    in_profile, outside_profile = split_by_profile(tuple(gates), configured)
+    deferred.extend(outside_profile)
     required = taxonomy.profile_for(task["task_class"]).required_gates
     known = {gate.gate_id for gate in gates} | {item["gate_id"] for item in deferred}
     for gate_id in required:
@@ -648,7 +683,7 @@ def run_profile(
                 {"gate_id": gate_id, "reason": "required by the class profile; not built in this slice"}
             )
 
-    composition = compose(tuple(gates))
+    composition = compose(in_profile)
     ended_at = canonical_timestamp(datetime.now(UTC))
     payload = {
         "task_id": task_id,
